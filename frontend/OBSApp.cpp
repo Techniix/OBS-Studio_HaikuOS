@@ -346,6 +346,10 @@ bool OBSApp::InitGlobalConfigDefaults()
 	config_set_default_string(appConfig, "Video", "Renderer", "OpenGL");
 #endif
 #endif
+#ifdef __HAIKU__
+	/* Haiku/Renga: which OpenGL renderer libobs-opengl uses (gl-haiku.c): "auto", "gpu" or "software" */
+	config_set_default_string(appConfig, "Video", "HaikuRenderer", "auto");
+#endif
 
 #ifdef _WIN32
 	config_set_default_bool(appConfig, "Audio", "DisableAudioDucking", true);
@@ -1287,6 +1291,20 @@ bool OBSApp::OBSInit()
 
 #if defined(__HAIKU__)
 	blog(LOG_INFO, "Platform: Haiku (%s)", QT_TO_UTF8(QApplication::platformName()));
+
+	/* Settings > Advanced > Renderer. libobs-opengl's Haiku backend (gl-haiku.c) reads OBS_HAIKU_GL when the
+	 * graphics device is created, which happens after this, once per session (the setting asks for a restart).
+	 * A value the user set in the environment wins, and so does the software mode the hang watchdog's restart
+	 * sets. */
+	const char *haikuRenderer = config_get_string(appConfig, "Video", "HaikuRenderer");
+	const char *envRenderer = getenv("OBS_HAIKU_GL");
+	if (envRenderer && *envRenderer) {
+		blog(LOG_INFO, "Renderer: OBS_HAIKU_GL=%s from the environment (setting: %s)", envRenderer,
+		     haikuRenderer ? haikuRenderer : "auto");
+	} else if (haikuRenderer && (strcmp(haikuRenderer, "gpu") == 0 || strcmp(haikuRenderer, "software") == 0)) {
+		setenv("OBS_HAIKU_GL", haikuRenderer, 1);
+		blog(LOG_INFO, "Renderer: %s (Settings > Advanced)", haikuRenderer);
+	}
 #elif !defined(_WIN32) && !defined(__APPLE__)
 	if (QApplication::platformName() == "xcb") {
 		auto native = qGuiApp->nativeInterface<QNativeInterface::QX11Application>();

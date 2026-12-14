@@ -643,13 +643,15 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	ui->adapterLabel = nullptr;
 	ui->adapter = nullptr;
 #else
+#ifndef __HAIKU__
+	/* Haiku keeps the renderer list: GPU or software OpenGL (LoadRendererList()) */
 	delete ui->rendererLabel;
 	delete ui->renderer;
-	delete ui->adapterLabel;
-	delete ui->adapter;
-
 	ui->rendererLabel = nullptr;
 	ui->renderer = nullptr;
+#endif
+	delete ui->adapterLabel;
+	delete ui->adapter;
 	ui->adapterLabel = nullptr;
 	ui->adapter = nullptr;
 #endif
@@ -1465,6 +1467,14 @@ void OBSBasicSettings::LoadRendererList()
 	ui->adapterLabel = nullptr;
 
 	ui->renderer->setCurrentIndex(index);
+#elif defined(__HAIKU__)
+	/* Video/HaikuRenderer, turned into OBS_HAIKU_GL at startup (OBSApp::OBSInit(), gl-haiku.c) */
+	const char *renderer = config_get_string(App()->GetAppConfig(), "Video", "HaikuRenderer");
+	ui->renderer->addItem(QTStr("Basic.Settings.Video.Renderer.Haiku.Auto"), QString("auto"));
+	ui->renderer->addItem(QTStr("Basic.Settings.Video.Renderer.Haiku.GPU"), QString("gpu"));
+	ui->renderer->addItem(QTStr("Basic.Settings.Video.Renderer.Haiku.Software"), QString("software"));
+	int index = ui->renderer->findData(QString(renderer ? renderer : "auto"));
+	ui->renderer->setCurrentIndex(index == -1 ? 0 : index);
 #endif
 }
 
@@ -3277,6 +3287,11 @@ void OBSBasicSettings::SaveAdvancedSettings()
 #if defined(_WIN32) || (defined(__APPLE__) && defined(__aarch64__))
 	if (WidgetChanged(ui->renderer)) {
 		config_set_string(App()->GetAppConfig(), "Video", "Renderer",
+				  QT_TO_UTF8(ui->renderer->currentData().toString()));
+	}
+#elif defined(__HAIKU__)
+	if (WidgetChanged(ui->renderer)) {
+		config_set_string(App()->GetAppConfig(), "Video", "HaikuRenderer",
 				  QT_TO_UTF8(ui->renderer->currentData().toString()));
 	}
 #endif
