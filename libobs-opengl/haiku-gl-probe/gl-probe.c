@@ -18,16 +18,18 @@
 /*
  * obs-haiku-gl-probe: self-test of the EGL OpenGL driver, run by libobs-opengl (gl-haiku.c) in a separate
  * process before OBS commits to EGL. A driver that hangs, crashes or renders garbage under OBS's usage
- * pattern then costs a fallback to the CPU renderer (OSMesa) instead of a frozen OBS. It is also meant as a
+ * pattern then costs a fallback to the software renderer (llvmpipe) instead of a frozen OBS. It is also meant as a
  * reproduction tool for driver developers: the options below switch the parts of the pattern on and off, and
  * --verbose prints every step before it runs, so the last line of a hung run names the call that hung.
  *
  * It does what libobs-opengl does on Haiku with a Screen Capture source in the scene, through the same glad
  * loaders and the same GL calls, frame by frame as obs_graphics_thread_loop() in libobs/obs-video.c does:
- *  - EGL_DEFAULT_DISPLAY, EGL_KHR_surfaceless_context, eglBindAPI(EGL_OPENGL_API), the config and the
- *    OpenGL 3.3 core context attributes of gl-haiku.c; the context is made current without a surface. One
- *    context is handed between threads under a mutex, as libobs's graphics mutex does, and every release is
- *    eglMakeCurrent(NO_SURFACE, NO_SURFACE, NO_CONTEXT), like device_leave_context();
+ *  - EGL_DEFAULT_DISPLAY, eglBindAPI(EGL_OPENGL_API), the config and the OpenGL 3.3 core context attributes
+ *    of gl-haiku.c; the context is made current without a surface (EGL_KHR_surfaceless_context) or, if the
+ *    driver lacks that, with a 1x1 pbuffer, as gl-haiku.c does. One context is handed between threads under a
+ *    mutex, as libobs's graphics mutex does, and every release is eglMakeCurrent(NO_SURFACE, NO_SURFACE,
+ *    NO_CONTEXT), like device_leave_context(). --software asks Renga's EGL driver for llvmpipe
+ *    (LIBGL_ALWAYS_SOFTWARE), like OBS's software renderer;
  *  - per frame, on the render thread (OBS's graphics thread), three holds of the context:
  *    1. gs_begin_frame(): enter and leave;
  *    2. output_frame(): the capture's new frame (every other frame: a 30 fps capture in a 60 fps canvas) is
@@ -136,6 +138,7 @@ static bool opt_fences = false, opt_verbose = false;
 
 static EGLDisplay display = EGL_NO_DISPLAY;
 static EGLContext context = EGL_NO_CONTEXT;
+static EGLSurface surface = EGL_NO_SURFACE; /* or a 1x1 pbuffer without EGL_KHR_surfaceless_context */
 
 /* models libobs's graphics mutex; whoever holds it has the context current */
 static pthread_mutex_t ctx_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -273,7 +276,7 @@ static void take_context(int slot, unsigned frame)
 	step_ex(slot, frame, "waiting for the context (held by the other thread)", true);
 	pthread_mutex_lock(&ctx_lock);
 	step(slot, frame, "eglMakeCurrent(context)");
-	if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
+	if (!eglMakeCurrent(display, surface, surface, context)) {
 		fprintf(stderr, "eglMakeCurrent failed: %s\n", egl_error());
 		quit(PROBE_NO_CONTEXT);
 	}
@@ -1082,6 +1085,7 @@ static void usage(const char *argv0, bool help)
 		"  --fences            wait for a fence after every frame (OBS never does)\n"
 		"  --stall SECONDS     report a step that has not returned after this long; 0: never (default 5)\n"
 		"  --timeout SECONDS   end the probe after this long plus 5 s (default 30; 0: never)\n"
+		"  --software          ask the EGL driver for llvmpipe (LIBGL_ALWAYS_SOFTWARE), OBS's software mode\n"
 		"  --verbose           print every step before it runs\n"
 		"  --help              this text\n"
 		"exit status: 0 pass, 1 usage, 2 no EGL, 3 no OpenGL 3.3 core context, 4 wrong pixels or GL error,\n"
@@ -1135,6 +1139,8 @@ int main(int argc, char **argv)
 			opt_handoff = false;
 		else if (strcmp(a, "--fences") == 0)
 			opt_fences = true;
+		else if (strcmp(a, "--software") == 0)
+			setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1); /* read by eglInitialize(), which comes later */
 		else if (strcmp(a, "--verbose") == 0)
 			opt_verbose = true;
 		else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0)
@@ -1175,19 +1181,37 @@ int main(int argc, char **argv)
 	}
 
 	step(SLOT_RENDER, 0, "creating the OpenGL context");
-	if (!has_extension(eglQueryString(display, EGL_EXTENSIONS), "EGL_KHR_surfaceless_context")) {
-		fprintf(stderr, "EGL_KHR_surfaceless_context missing\n");
-		quit(PROBE_NO_CONTEXT);
-	}
+	const bool surfaceless = has_extension(eglQueryString(display, EGL_EXTENSIONS), "EGL_KHR_surfaceless_context");
+	if (!surfaceless)
+		printf("EGL_KHR_surfaceless_context missing, using a 1x1 pbuffer as gl-haiku.c does\n");
 	if (!eglBindAPI(EGL_OPENGL_API)) {
 		fprintf(stderr, "desktop OpenGL is not available: %s\n", egl_error());
 		quit(PROBE_NO_CONTEXT);
 	}
+	/* clang-format off */
+	const EGLint pbuffer_config_attribs[] = {
+		EGL_RED_SIZE, 8,
+		EGL_GREEN_SIZE, 8,
+		EGL_BLUE_SIZE, 8,
+		EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+		EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+		EGL_NONE,
+	};
+	/* clang-format on */
 	EGLConfig config;
 	EGLint count = 0;
-	if (!eglChooseConfig(display, config_attribs, &config, 1, &count) || count == 0) {
+	if (!eglChooseConfig(display, surfaceless ? config_attribs : pbuffer_config_attribs, &config, 1, &count) ||
+	    count == 0) {
 		fprintf(stderr, "no suitable EGL config: %s\n", egl_error());
 		quit(PROBE_NO_CONTEXT);
+	}
+	if (!surfaceless) {
+		static const EGLint pbuffer_attribs[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+		surface = eglCreatePbufferSurface(display, config, pbuffer_attribs);
+		if (surface == EGL_NO_SURFACE) {
+			fprintf(stderr, "unable to create a 1x1 pbuffer: %s\n", egl_error());
+			quit(PROBE_NO_CONTEXT);
+		}
 	}
 	context = eglCreateContext(display, config, EGL_NO_CONTEXT, ctx_attribs);
 #ifdef _DEBUG

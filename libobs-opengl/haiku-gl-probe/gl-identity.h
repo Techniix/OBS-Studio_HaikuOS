@@ -19,7 +19,7 @@
  * Identity of the OpenGL driver stack, shared by obs-haiku-gl-probe (gl-probe.c) and gl-haiku.c.
  *
  * When the hardware driver hangs at run time, gl-haiku.c records the driver's identity in a marker file and
- * later sessions use the CPU renderer as long as the same driver is installed. "The same driver" means:
+ * later sessions use the software renderer as long as the same driver is installed. "The same driver" means:
  *  - the same GL_RENDERER and GL_VERSION strings,
  *  - the same files (path, size, modification time) for every image loaded into the team that belongs to the
  *    GL/Vulkan driver stack (libEGL, libGL, Mesa/gallium, Vulkan loader and ICDs, ...), after EGL and the GL

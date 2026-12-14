@@ -23,27 +23,37 @@
  * offscreen; on present, the finished frame is read back and handed to the owner of the window through the
  * callback in struct gs_window. The owner (e.g. the Qt frontend) blits it into its view.
  *
- * Two backends, tried in this order (OBS_HAIKU_GL=egl or OBS_HAIKU_GL=osmesa forces one):
+ * Renga's Mesa (RengaPorts mesa 26.3, libglvnd) has one EGL driver for Haiku, which creates either of two
+ * Gallium screens: Zink on the GPU's Vulkan driver when there is one (NVK on NVIDIA, through Quasar), or the
+ * llvmpipe software rasteriser otherwise, or when LIBGL_ALWAYS_SOFTWARE is set before eglInitialize()
+ * (Renga's mesa patch "egl/haiku: Zink when there is a Vulkan GPU, else the software rasteriser"). OBS uses
+ * that driver in two modes, which differ only in that variable:
  *
- *  - EGL with a surfaceless context; each swapchain is a framebuffer object with a color renderbuffer, which
- *    OBS uses wherever it would use framebuffer 0 (gl_platform_default_framebuffer()). Works with any Mesa EGL
- *    for Haiku: Mesa 25+ (mesa_eglvnd) and the Zink/NVK stack of the nvidia-haiku driver. EGL pbuffers are not
- *    used on purpose: Mesa's Haiku EGL driver reads the size of every surface it makes current from its
- *    window (BitmapHook), and pbuffers have none.
- *  - OSMesa. Mesa 22.0.5, the version HaikuPorts currently ships, has its Haiku EGL driver disabled (its
- *    eglInitialize() always fails), but builds OSMesa on llvmpipe. An OSMesa context renders into a
- *    caller-provided memory buffer, one per swapchain. libOSMesa is loaded at runtime, so the same binary works
- *    whether or not it exists (Mesa 25 removed OSMesa).
+ *  - GPU: whatever the driver picks, normally Zink on the GPU. Used only after the driver passed a self-test,
+ *    and watched for hangs (below).
+ *  - Software: llvmpipe on the CPU, slower but independent of the GPU driver. Used when the self-test fails,
+ *    after a recorded hang, and when chosen in Settings > Advanced > Renderer.
  *
- * Unless a backend is forced, EGL is only used after the driver passed a self-test: obs-haiku-gl-probe (installed
- * next to the obs executable, see haiku-gl-probe/gl-probe.c) runs OBS's usage pattern in a separate process
- * under a timeout. A driver that hangs, crashes or renders wrong pixels there gets OSMesa instead of a frozen
- * OBS. See run_gl_probe().
+ * OBS_HAIKU_GL=gpu or OBS_HAIKU_GL=software forces one (the frontend sets it from the Renderer setting unless
+ * the user did). Mesa 26 has no OSMesa (removed upstream in 25.1), which the stock Haiku branch of this port
+ * still uses with Mesa 22.
  *
- * A driver can also pass the self-test and hang later on a path the test doesn't reach. With EGL, a watchdog
+ * In both modes the context has no window surface: it is made current surfaceless (EGL_KHR_surfaceless_context)
+ * or, if the driver lacks that, with a 1x1 pbuffer (Renga's mesa patch "egl/haiku, hgl: make pbuffers work
+ * without a window"). Each swapchain is a framebuffer object with a color renderbuffer, which OBS uses
+ * wherever it would use framebuffer 0 (gl_platform_default_framebuffer()). The EGL display is
+ * EGL_DEFAULT_DISPLAY: Renga's Mesa is built with the Haiku platform only (-Dplatforms=haiku), so neither
+ * DISPLAY (Xwayland) nor EGL_PLATFORM can steer it to X11 or Wayland.
+ *
+ * Unless a mode is forced, the GPU is only used after the driver passed a self-test: obs-haiku-gl-probe
+ * (installed next to the obs executable, see haiku-gl-probe/gl-probe.c) runs OBS's usage pattern in a separate
+ * process under a timeout. A driver that hangs, crashes or renders wrong pixels there gets the software mode
+ * instead of a frozen OBS. See run_gl_probe().
+ *
+ * A driver can also pass the self-test and hang later on a path the test doesn't reach. In the GPU mode, a watchdog
  * thread notices when a thread has held the context for too long (see watchdog_thread()), logs the driver's
- * identity, records it in a marker file and offers to restart OBS with the CPU renderer. Later launches skip
- * EGL while that same driver is installed (see gl_platform_create()).
+ * identity, records it in a marker file and offers to restart OBS with the software renderer. Later launches use
+ * the software mode while that same driver is installed (see gl_platform_create()).
  *
  * Readback costs one glReadPixels per displayed frame, which is acceptable for preview/projector sizes and
  * keeps the renderer independent of any toolkit. The rows are handed over bottom-up as GL returns them, with
@@ -51,7 +61,6 @@
  * flip.
  */
 
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -101,42 +110,16 @@ static const EGLint config_attribs[] = {
 };
 /* clang-format on */
 
-/* OSMesa (GL/osmesa.h), declared here because it is loaded with dlopen() */
-typedef struct osmesa_context *OSMesaContext;
-typedef void (*OSMESAproc)(void);
-#define OSMESA_BGRA 0x1
-#define OSMESA_FORMAT 0x22
-#define OSMESA_DEPTH_BITS 0x30
-#define OSMESA_STENCIL_BITS 0x31
-#define OSMESA_ACCUM_BITS 0x32
-#define OSMESA_PROFILE 0x33
-#define OSMESA_CORE_PROFILE 0x34
-#define OSMESA_CONTEXT_MAJOR_VERSION 0x36
-#define OSMESA_CONTEXT_MINOR_VERSION 0x37
-
-struct osmesa_api {
-	void *lib;
-	OSMesaContext (*CreateContextAttribs)(const int *attribs, OSMesaContext share);
-	void (*DestroyContext)(OSMesaContext ctx);
-	unsigned char (*MakeCurrent)(OSMesaContext ctx, void *buffer, unsigned int type, int width, int height);
-	OSMESAproc (*GetProcAddress)(const char *name);
-};
-
-static struct osmesa_api osmesa;
-
 struct gl_windowinfo {
 	uint32_t cx;
 	uint32_t cy;
 
-	/* EGL backend: framebuffer object + color renderbuffer (created lazily, needs a current context) */
+	/* framebuffer object + color renderbuffer (created lazily, needs a current context) */
 	GLuint fbo;
 	GLuint color;
 	uint32_t fbo_cx, fbo_cy;
 	/* size at which the framebuffer object was last found incomplete; not retried until the size changes */
 	uint32_t fbo_failed_cx, fbo_failed_cy;
-
-	/* OSMesa backend: the swapchain's color buffer (cx * cy * 4) */
-	uint8_t *osmesa_buffer;
 
 	void (*present)(void *param, const uint8_t *top_row, uint32_t width, uint32_t height, int32_t stride);
 	void *param;
@@ -153,18 +136,15 @@ struct gl_identity {
 };
 
 struct gl_platform {
-	bool use_osmesa;
+	bool software; /* LIBGL_ALWAYS_SOFTWARE was set for this context: llvmpipe */
 
-	/* EGL backend */
 	EGLDisplay display;
 	EGLConfig config;
 	EGLContext context;
+	/* EGL_NO_SURFACE (surfaceless) or a 1x1 pbuffer, made current with the context; never drawn to */
+	EGLSurface surface;
 
-	/* OSMesa backend */
-	OSMesaContext osmesa_ctx;
-	uint32_t osmesa_dummy; /* 1x1 buffer used when no swapchain is loaded */
-
-	/* EGL backend: the driver's identity and the hang watchdog (see watchdog_thread()) */
+	/* GPU mode: the driver's identity and the hang watchdog (see watchdog_thread()) */
 	struct gl_identity identity;         /* reported by the self-test (valid only if it passed) */
 	struct gl_identity process_identity; /* computed in this process once EGL is up */
 	bool marker_preexisting;             /* a hang record existed at startup: never removed by the watchdog */
@@ -181,7 +161,6 @@ struct gl_platform {
 	_Atomic uint64_t hold_seq;   /* number of device_enter_context() calls so far: identifies a hold */
 };
 
-#define GL_UNSIGNED_BYTE_VALUE 0x1401 /* GL_UNSIGNED_BYTE, for OSMesaMakeCurrent */
 
 static const char *egl_error_string(EGLint error)
 {
@@ -235,9 +214,21 @@ static bool has_extension(const char *extensions, const char *name)
 /* ---------------------------------------------------------------------------------------------------------- */
 /* EGL                                                                                                        */
 
-static bool egl_context_create(struct gl_platform *plat)
+/* software: ask Renga's Haiku EGL driver for llvmpipe. The driver reads LIBGL_ALWAYS_SOFTWARE when the display
+ * is initialized (haiku_create_screen()), so it is set before eglInitialize() and cleared again for the GPU
+ * mode (a display terminated and initialized again creates a new screen). Setting it process-wide is fine:
+ * OBS has one GL context, and child processes started later (the browser source helper) render in software
+ * either way. */
+static bool egl_context_create(struct gl_platform *plat, bool software)
 {
 	EGLint major = 0, minor = 0, count = 0;
+
+	if (software)
+		setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+	else if (plat->software)
+		unsetenv("LIBGL_ALWAYS_SOFTWARE"); /* only if OBS set it; a user's own setting stays */
+	plat->software = software;
+	plat->surface = EGL_NO_SURFACE;
 
 	if (!gladLoadEGL()) {
 		blog(LOG_INFO, "Haiku EGL: unable to load EGL entry points");
@@ -260,19 +251,39 @@ static bool egl_context_create(struct gl_platform *plat)
 	blog(LOG_INFO, "Haiku EGL: version %d.%d, vendor: %s", major, minor, vendor ? vendor : "?");
 
 	const char *exts = eglQueryString(plat->display, EGL_EXTENSIONS);
-	if (!has_extension(exts, "EGL_KHR_surfaceless_context")) {
-		blog(LOG_INFO, "Haiku EGL: EGL_KHR_surfaceless_context missing");
-		goto fail;
-	}
+	const bool surfaceless = has_extension(exts, "EGL_KHR_surfaceless_context");
+	if (!surfaceless)
+		blog(LOG_INFO, "Haiku EGL: EGL_KHR_surfaceless_context missing, using a 1x1 pbuffer");
 
 	if (!eglBindAPI(EGL_OPENGL_API)) {
 		blog(LOG_INFO, "Haiku EGL: desktop OpenGL is not available: %s", egl_last_error());
 		goto fail;
 	}
 
-	if (!eglChooseConfig(plat->display, config_attribs, &plat->config, 1, &count) || count == 0) {
+	/* clang-format off */
+	const EGLint pbuffer_config_attribs[] = {
+		EGL_RED_SIZE, 8,
+		EGL_GREEN_SIZE, 8,
+		EGL_BLUE_SIZE, 8,
+		EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+		EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+		EGL_NONE,
+	};
+	/* clang-format on */
+	if (!eglChooseConfig(plat->display, surfaceless ? config_attribs : pbuffer_config_attribs, &plat->config, 1,
+			     &count) ||
+	    count == 0) {
 		blog(LOG_INFO, "Haiku EGL: no suitable config: %s", egl_last_error());
 		goto fail;
+	}
+
+	if (!surfaceless) {
+		static const EGLint pbuffer_attribs[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+		plat->surface = eglCreatePbufferSurface(plat->display, plat->config, pbuffer_attribs);
+		if (plat->surface == EGL_NO_SURFACE) {
+			blog(LOG_INFO, "Haiku EGL: unable to create a 1x1 pbuffer: %s", egl_last_error());
+			goto fail;
+		}
 	}
 
 	plat->context = eglCreateContext(plat->display, plat->config, EGL_NO_CONTEXT, ctx_attribs);
@@ -290,6 +301,9 @@ static bool egl_context_create(struct gl_platform *plat)
 	return true;
 
 fail:
+	if (plat->surface != EGL_NO_SURFACE)
+		eglDestroySurface(plat->display, plat->surface);
+	plat->surface = EGL_NO_SURFACE;
 	eglTerminate(plat->display);
 	plat->display = EGL_NO_DISPLAY;
 	return false;
@@ -302,8 +316,11 @@ static void egl_context_destroy(struct gl_platform *plat)
 	eglMakeCurrent(plat->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	if (plat->context != EGL_NO_CONTEXT)
 		eglDestroyContext(plat->display, plat->context);
+	if (plat->surface != EGL_NO_SURFACE)
+		eglDestroySurface(plat->display, plat->surface);
 	eglTerminate(plat->display);
 	plat->context = EGL_NO_CONTEXT;
+	plat->surface = EGL_NO_SURFACE;
 	plat->display = EGL_NO_DISPLAY;
 }
 
@@ -360,96 +377,13 @@ static void egl_swapchain_free(struct gl_windowinfo *wi)
 }
 
 /* ---------------------------------------------------------------------------------------------------------- */
-/* OSMesa                                                                                                     */
-
-static bool osmesa_load(void)
-{
-	if (osmesa.lib)
-		return true;
-
-	static const char *names[] = {"libOSMesa.so.8", "libOSMesa.so", NULL};
-	for (const char **name = names; *name && !osmesa.lib; name++)
-		osmesa.lib = dlopen(*name, RTLD_NOW | RTLD_LOCAL);
-	if (!osmesa.lib) {
-		blog(LOG_ERROR, "Haiku GL: libOSMesa not found: %s", dlerror());
-		return false;
-	}
-
-	osmesa.CreateContextAttribs = dlsym(osmesa.lib, "OSMesaCreateContextAttribs");
-	osmesa.DestroyContext = dlsym(osmesa.lib, "OSMesaDestroyContext");
-	osmesa.MakeCurrent = dlsym(osmesa.lib, "OSMesaMakeCurrent");
-	osmesa.GetProcAddress = dlsym(osmesa.lib, "OSMesaGetProcAddress");
-
-	if (!osmesa.CreateContextAttribs || !osmesa.DestroyContext || !osmesa.MakeCurrent || !osmesa.GetProcAddress) {
-		blog(LOG_ERROR, "Haiku GL: libOSMesa lacks required functions");
-		dlclose(osmesa.lib);
-		memset(&osmesa, 0, sizeof(osmesa));
-		return false;
-	}
-	return true;
-}
-
-static bool osmesa_context_create(struct gl_platform *plat)
-{
-	if (!osmesa_load())
-		return false;
-
-	/* clang-format off */
-	const int attribs[] = {
-		OSMESA_FORMAT, OSMESA_BGRA,
-		OSMESA_DEPTH_BITS, 0,
-		OSMESA_STENCIL_BITS, 0,
-		OSMESA_ACCUM_BITS, 0,
-		OSMESA_PROFILE, OSMESA_CORE_PROFILE,
-		OSMESA_CONTEXT_MAJOR_VERSION, 3,
-		OSMESA_CONTEXT_MINOR_VERSION, 3,
-		0,
-	};
-	/* clang-format on */
-
-	plat->osmesa_ctx = osmesa.CreateContextAttribs(attribs, NULL);
-	if (!plat->osmesa_ctx) {
-		blog(LOG_ERROR, "Haiku GL: OSMesa could not create an OpenGL 3.3 core context");
-		return false;
-	}
-
-	plat->use_osmesa = true;
-	return true;
-}
-
-static void osmesa_context_destroy(struct gl_platform *plat)
-{
-	if (!plat->osmesa_ctx)
-		return;
-	osmesa.MakeCurrent(NULL, NULL, 0, 0, 0);
-	osmesa.DestroyContext(plat->osmesa_ctx);
-	plat->osmesa_ctx = NULL;
-}
-
-/* ---------------------------------------------------------------------------------------------------------- */
 /* Common                                                                                                     */
 
 static bool make_current(gs_device_t *device)
 {
 	struct gl_platform *plat = device->plat;
 
-	if (plat->use_osmesa) {
-		struct gl_windowinfo *wi = device->cur_swap ? device->cur_swap->wi : NULL;
-		void *buffer = &plat->osmesa_dummy;
-		int cx = 1, cy = 1;
-		if (wi && wi->osmesa_buffer) {
-			buffer = wi->osmesa_buffer;
-			cx = (int)wi->cx;
-			cy = (int)wi->cy;
-		}
-		if (!osmesa.MakeCurrent(plat->osmesa_ctx, buffer, GL_UNSIGNED_BYTE_VALUE, cx, cy)) {
-			blog(LOG_ERROR, "Haiku GL: OSMesaMakeCurrent(%dx%d) failed", cx, cy);
-			return false;
-		}
-		return true;
-	}
-
-	if (!eglMakeCurrent(plat->display, EGL_NO_SURFACE, EGL_NO_SURFACE, plat->context)) {
+	if (!eglMakeCurrent(plat->display, plat->surface, plat->surface, plat->context)) {
 		blog(LOG_ERROR, "Haiku EGL: failed to make context current: %s", egl_last_error());
 		return false;
 	}
@@ -458,26 +392,22 @@ static bool make_current(gs_device_t *device)
 
 static void release_current(struct gl_platform *plat)
 {
-	if (plat->use_osmesa) {
-		osmesa.MakeCurrent(NULL, NULL, 0, 0, 0);
-		return;
-	}
 	if (!eglMakeCurrent(plat->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT))
 		blog(LOG_ERROR, "Haiku EGL: failed to release context: %s", egl_last_error());
 }
 
-/* With EGL, "framebuffer 0" of the current swapchain is its framebuffer object. Rebind it if OBS is currently
+/* "Framebuffer 0" of the current swapchain is its framebuffer object. Rebind it if OBS is currently
  * drawing to the swapchain (cur_fbo == NULL) so a swapchain switch or resize takes effect. */
 static void bind_swapchain_framebuffer(gs_device_t *device)
 {
-	if (device->plat->use_osmesa || device->cur_fbo)
+	if (device->cur_fbo)
 		return;
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl_platform_default_framebuffer(device));
 }
 
 GLuint gl_platform_default_framebuffer(gs_device_t *device)
 {
-	if (device->plat->use_osmesa || !device->cur_swap || !device->cur_swap->wi)
+	if (!device->cur_swap || !device->cur_swap->wi)
 		return 0;
 	struct gl_windowinfo *wi = device->cur_swap->wi;
 	if (!egl_swapchain_fbo(wi))
@@ -506,7 +436,6 @@ extern void gl_windowinfo_destroy(struct gl_windowinfo *wi)
 	if (!wi)
 		return;
 
-	bfree(wi->osmesa_buffer);
 	bfree(wi->readback);
 	bfree(wi);
 }
@@ -514,19 +443,12 @@ extern void gl_windowinfo_destroy(struct gl_windowinfo *wi)
 /* Makes the freshly created context current and loads the GL entry points through it. */
 static bool load_gl(gs_device_t *device)
 {
-	struct gl_platform *plat = device->plat;
-
 	if (!make_current(device))
 		return false;
 
-	if (plat->use_osmesa) {
-		/* OSMesaGetProcAddress resolves every GL entry point through Mesa's dispatch table */
-		gladLoadGLLoader((GLADloadproc)osmesa.GetProcAddress);
-	} else {
-		/* eglGetProcAddress returns core entry points too (EGL 1.5 / EGL_KHR_get_all_proc_addresses);
-		 * fall back to dlsym on libGL if that is not available. */
-		gladLoadGLLoader((GLADloadproc)eglGetProcAddress);
-	}
+	/* eglGetProcAddress returns core entry points too (EGL 1.5 / EGL_KHR_get_all_proc_addresses); fall back
+	 * to dlsym on libGL if that is not available. */
+	gladLoadGLLoader((GLADloadproc)eglGetProcAddress);
 	if (!GLAD_GL_VERSION_3_3 && !gladLoadGL()) {
 		blog(LOG_ERROR, "Haiku GL: failed to load OpenGL entry points");
 		return false;
@@ -550,7 +472,7 @@ static bool load_gl(gs_device_t *device)
 enum gl_probe_result {
 	GL_PROBE_PASSED,
 	GL_PROBE_NO_EGL,      /* the probe found no usable EGL display */
-	GL_PROBE_FAILED,      /* hang, crash, wrong pixels, no suitable context: don't use EGL */
+	GL_PROBE_FAILED,      /* hang, crash, wrong pixels, no suitable context: don't use the GPU */
 	GL_PROBE_UNAVAILABLE, /* skipped, missing or could not be run: behave as without a probe */
 };
 
@@ -727,7 +649,7 @@ static int gl_probe_fd(int fd)
  * target, NV12 stage surfaces mapped a frame late, two previews read back with glReadPixels, one of them
  * resized and reopened) for 60 frames paced at 60 fps, and checks the pixels. A driver that hangs (as a young
  * NVK/Zink once did on its first frames) would otherwise freeze OBS's graphics thread and with it the UI; in a
- * child process it costs the timeout and a fallback to OSMesa. A step that hangs inside the probe is reported
+ * child process it costs the timeout and a fallback to the software renderer. A step that hangs inside the probe is reported
  * by the probe itself (a "STALL:" line naming the call) before this timeout kills it. The probe runs on every
  * launch, so a driver update is always re-tested; on a healthy driver it costs one EGL initialisation and about
  * a second of rendering. Its output goes into the OBS log, except the driver identity it reports, which is
@@ -906,7 +828,7 @@ static enum gl_probe_result run_gl_probe(struct gl_identity *identity)
 /*
  * The hang record: a small text file in OBS's config directory, written by the watchdog when the hardware
  * driver hangs, holding the hung driver's identity (haiku-gl-probe/gl-identity.h). While it exists and the
- * installed driver has the same identity, OBS uses the CPU renderer; every such start says so in the log,
+ * installed driver has the same identity, OBS uses the software renderer; every such start says so in the log,
  * with the file's path. A changed identity (driver updated) removes it.
  *
  * It holds up to two identities, because the same driver stack does not look the same from two processes (OBS
@@ -1014,7 +936,7 @@ static bool hang_marker_write(const struct gl_identity *probe_id, const struct g
 		if (file) {
 			fprintf(file,
 				"# Written by OBS Studio when the hardware OpenGL driver stopped responding.\n"
-				"# While this driver (identity below) is installed, OBS uses the CPU renderer.\n"
+				"# While this driver (identity below) is installed, OBS uses the software renderer.\n"
 				"# Updating the driver or deleting this file makes OBS use the driver again;\n"
 				"# OBS_HAIKU_GL=egl uses it for one session regardless.\n"
 				"# Driver: %s\n",
@@ -1049,46 +971,8 @@ static bool hang_marker_write(const struct gl_identity *probe_id, const struct g
 	return ok;
 }
 
-/* Whether libOSMesa can be found on the library path, without loading it into a process that has a hung
- * driver in it. */
-static bool osmesa_installed(void)
-{
-	if (osmesa.lib)
-		return true;
-
-	const char *env = getenv("LIBRARY_PATH");
-	char *list = bstrdup(env && *env ? env
-					 : "/boot/home/config/non-packaged/lib:/boot/home/config/lib:"
-					   "/boot/system/non-packaged/lib:/boot/system/lib");
-	char *app_dir = os_get_executable_path_ptr("");
-	bool found = false;
-	char *save = NULL;
-
-	for (char *dir = strtok_r(list, ":", &save); dir && !found; dir = strtok_r(NULL, ":", &save)) {
-		struct dstr path = {0};
-		/* %A is the application's directory */
-		if (strncmp(dir, "%A", 2) == 0) {
-			dstr_copy(&path, app_dir ? app_dir : "");
-			dstr_cat(&path, dir + 2);
-		} else {
-			dstr_copy(&path, dir);
-		}
-		const size_t base = path.len;
-		static const char *names[] = {"/libOSMesa.so.8", "/libOSMesa.so"};
-		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && !found; i++) {
-			dstr_resize(&path, base);
-			dstr_cat(&path, names[i]);
-			found = access(path.array, R_OK) == 0;
-		}
-		dstr_free(&path);
-	}
-	bfree(app_dir);
-	bfree(list);
-	return found;
-}
-
 /* ---------------------------------------------------------------------------------------------------------- */
-/* Hang watchdog (EGL only)                                                                                   */
+/* Hang watchdog (GPU only)                                                                                   */
 
 /*
  * libobs's graphics thread enters the context (gs_enter_context() -> device_enter_context(), once per outermost
@@ -1117,7 +1001,7 @@ static bool osmesa_installed(void)
  * without a watchdog.
  *
  * On a hang the watchdog logs it, writes the hang record (now, not when the user answers: after a GPU hang the
- * machine may have to be reset) and shows an alert offering to restart OBS with the CPU renderer. It never
+ * machine may have to be reset) and shows an alert offering to restart OBS with the software renderer. It never
  * ends OBS by itself. If the hold ends after all, the alert is closed and the record removed.
  */
 #define GL_WATCHDOG_DEFAULT_TIMEOUT_S 15
@@ -1128,10 +1012,10 @@ static bool osmesa_installed(void)
 #define GL_WATCHDOG_MAX_TICK_NS 3000000000ull
 
 /*
- * Restarts OBS with the CPU renderer: a shell waits for this team to end (so OBS's single-instance lock is
+ * Restarts OBS with the software renderer: a shell waits for this team to end (so OBS's single-instance lock is
  * free again; at most 20 s, a thread stuck in a kernel driver can keep a dying team around), then runs the
- * same executable with the same arguments and OBS_HAIKU_GL=osmesa, so the new instance does not touch the
- * hung driver at all, not even for the self-test. Then ends this team. Only returns if nothing could be
+ * same executable with the same arguments and OBS_HAIKU_GL=software, so the new instance does not touch
+ * the GPU at all, not even for the self-test. Then ends this team. Only returns if nothing could be
  * started.
  *
  * The shell is started with load_image(), which creates the new team directly. posix_spawn() with attributes
@@ -1189,7 +1073,7 @@ static void relaunch_obs(void)
 		if (strncmp(environ[i], "OBS_HAIKU_GL=", strlen("OBS_HAIKU_GL=")) != 0)
 			envp[e++] = environ[i];
 	}
-	envp[e++] = "OBS_HAIKU_GL=osmesa";
+	envp[e++] = "OBS_HAIKU_GL=software";
 	envp[e] = NULL;
 
 	/* the new team's main thread is created suspended */
@@ -1204,7 +1088,7 @@ static void relaunch_obs(void)
 			kill_team(shell);
 		return;
 	}
-	blog(LOG_ERROR, "Haiku GL watchdog: restarting %s with OBS_HAIKU_GL=osmesa, ending this instance", exe);
+	blog(LOG_ERROR, "Haiku GL watchdog: restarting %s with OBS_HAIKU_GL=software, ending this instance", exe);
 
 	/* Ends every thread of this team, the one stuck in the driver included (kill_team() wants a real team
 	 * id, B_CURRENT_TEAM is rejected). The shell is a team of its own and is not affected. */
@@ -1277,25 +1161,24 @@ static struct gl_haiku_alert *watchdog_alert(struct gl_platform *plat, uint64_t 
 		    "message closes by itself if it does.\n\n",
 		    (double)held_ns / 1e9, plat->renderer);
 	if (can_restart)
-		dstr_cat(&text, "OBS can restart with the CPU renderer, which is slower but does not depend on the "
-				"driver. Restarting stops a recording or stream in progress, and the recording may "
+		dstr_cat(&text, "OBS can restart with the software renderer, which is slower but does not depend on "
+				"the driver. Restarting stops a recording or stream in progress, and the recording may "
 				"be incomplete.");
 	else
-		dstr_cat(&text, "The CPU renderer (libOSMesa, HaikuPorts package \"mesa\") is not installed, so OBS "
-				"cannot switch to it. Quitting stops a recording or stream in progress, and the "
+		dstr_cat(&text, "OBS cannot switch to the software renderer now. Quitting stops a recording or stream in progress, and the "
 				"recording may be incomplete.");
 	if (recorded) {
 		char *path = os_get_config_path_ptr(GL_HANG_MARKER);
 		dstr_catf(&text,
-			  "\n\nIf OBS is ended while the driver does not respond, it uses the CPU renderer from then "
-			  "on, until the graphics driver is updated or the file %s is deleted.",
+			  "\n\nIf OBS is ended while the driver does not respond, it uses the software renderer from "
+			  "then on, until the graphics driver is updated or the file %s is deleted.",
 			  path ? path : GL_HANG_MARKER);
 		bfree(path);
 	}
 
 	/* the harmless button is the default one */
 	struct gl_haiku_alert *alert = gl_haiku_alert_show(
-		"OBS Studio", text.array, can_restart ? "Restart with CPU renderer" : "Quit OBS", "Keep waiting");
+		"OBS Studio", text.array, can_restart ? "Restart with software renderer" : "Quit OBS", "Keep waiting");
 	dstr_free(&text);
 	return alert;
 }
@@ -1337,7 +1220,7 @@ static void *watchdog_thread(void *data)
 
 		if (hung_seq) {
 			if (!held || seq != hung_seq) {
-				/* that hold ended after all: not a hang worth a CPU renderer next time */
+				/* that hold ended after all: not a hang worth the software renderer next time */
 				blog(LOG_WARNING,
 				     "Haiku GL watchdog: the graphics driver responded again after %.0f s; keeping the "
 				     "hardware renderer",
@@ -1361,7 +1244,7 @@ static void *watchdog_thread(void *data)
 				alert = NULL;
 				if (answer == GL_HAIKU_ALERT_ACTION) {
 					blog(LOG_ERROR, "Haiku GL watchdog: the user chose to %s",
-					     can_restart ? "restart with the CPU renderer" : "quit");
+					     can_restart ? "restart with the software renderer" : "quit");
 					if (can_restart) {
 						relaunch_obs();
 					} else {
@@ -1445,9 +1328,8 @@ static void *watchdog_thread(void *data)
 
 		hung_seq = seq;
 		watchdog_report(plat, held_ns, holder, name, &recorded);
-		can_restart = osmesa_installed();
-		if (!can_restart)
-			blog(LOG_ERROR, "Haiku GL watchdog: libOSMesa is not installed, no CPU renderer to restart with");
+		/* llvmpipe is part of the same Mesa as the GPU path, so the software renderer is always there */
+		can_restart = true;
 		alert = watchdog_alert(plat, held_ns, can_restart, recorded);
 		if (!alert) {
 			blog(LOG_ERROR, "Haiku GL watchdog: no alert can be shown (no BApplication); OBS keeps waiting "
@@ -1507,46 +1389,34 @@ static void watchdog_stop(struct gl_platform *plat)
 
 /* ---------------------------------------------------------------------------------------------------------- */
 
-static bool egl_create_and_load(gs_device_t *device, bool fallback_available)
+/* Creates the context in the given mode and loads the GL entry points. */
+static bool create_and_load(gs_device_t *device, bool software)
 {
 	struct gl_platform *plat = device->plat;
 
-	if (!egl_context_create(plat)) {
-		if (fallback_available)
-			blog(LOG_INFO, "Haiku GL: no usable EGL (normal with HaikuPorts' Mesa 22), using OSMesa");
+	if (!egl_context_create(plat, software))
 		return false;
-	}
 	if (load_gl(device))
 		return true;
 
 	/* a context that cannot be made current or is below 3.3 is as good as none */
 	egl_context_destroy(plat);
-	if (fallback_available)
-		blog(LOG_INFO, "Haiku GL: EGL context unusable, falling back to OSMesa");
 	return false;
 }
 
-static bool osmesa_create_and_load(gs_device_t *device)
+/* The software mode where the GPU should be avoided. If even that fails, the GPU is the only chance left. */
+static bool software_instead_of_gpu(gs_device_t *device, const char *why)
 {
-	struct gl_platform *plat = device->plat;
-
-	if (!osmesa_context_create(plat))
-		return false;
-	if (load_gl(device))
+	if (create_and_load(device, true))
 		return true;
-
-	osmesa_context_destroy(plat);
-	plat->use_osmesa = false;
-	return false;
+	blog(LOG_WARNING, "Haiku GL: the software renderer is not available; using the GPU driver that %s", why);
+	return create_and_load(device, false);
 }
 
-/* Without OSMesa (Mesa 25 has none) a driver that should be avoided is the only chance left. */
-static bool osmesa_instead_of_egl(gs_device_t *device, const char *why)
+/* llvmpipe or softpipe: what LIBGL_ALWAYS_SOFTWARE gives */
+static bool renderer_is_software(const char *renderer)
 {
-	if (osmesa_create_and_load(device))
-		return true;
-	blog(LOG_WARNING, "Haiku GL: OSMesa is not available; using the hardware driver that %s", why);
-	return egl_create_and_load(device, false);
+	return renderer && (strstr(renderer, "llvmpipe") || strstr(renderer, "softpipe"));
 }
 
 extern struct gl_platform *gl_platform_create(gs_device_t *device, uint32_t adapter)
@@ -1556,44 +1426,65 @@ extern struct gl_platform *gl_platform_create(gs_device_t *device, uint32_t adap
 	struct gl_platform *plat = bzalloc(sizeof(struct gl_platform));
 	plat->display = EGL_NO_DISPLAY;
 	plat->context = EGL_NO_CONTEXT;
+	plat->surface = EGL_NO_SURFACE;
 	device->plat = plat;
 
+	/* OBS_HAIKU_GL: "gpu" or "software" (the frontend sets it from Settings > Advanced > Renderer unless the
+	 * user set it). The names of the earlier backends are still understood: "egl" for gpu, "osmesa" for
+	 * software. Anything else is automatic. */
 	const char *forced = getenv("OBS_HAIKU_GL");
-	const bool want_egl = !forced || strcmp(forced, "osmesa") != 0;
-	const bool want_osmesa = !forced || strcmp(forced, "egl") != 0;
+	bool force_gpu = false, force_software = false;
+	if (forced && *forced) {
+		force_gpu = strcmp(forced, "gpu") == 0 || strcmp(forced, "egl") == 0;
+		force_software = strcmp(forced, "software") == 0 || strcmp(forced, "osmesa") == 0 ||
+				 strcmp(forced, "cpu") == 0;
+		if (!force_gpu && !force_software && strcmp(forced, "auto") != 0)
+			blog(LOG_WARNING, "Haiku GL: OBS_HAIKU_GL=%s is not gpu, software or auto; ignored", forced);
+	}
 
-	/* Nothing forced: test the EGL driver in a separate process first (see run_gl_probe()). */
+	if (force_software) {
+		blog(LOG_INFO, "Haiku GL: software renderer chosen (OBS_HAIKU_GL=%s)", forced);
+		if (!create_and_load(device, true)) {
+			blog(LOG_ERROR, "Haiku GL: the software renderer (Mesa's llvmpipe) is not available. Renga's "
+					"\"mesa\" and \"mesa_eglvnd\" packages provide it");
+			bfree(plat);
+			device->plat = NULL;
+			return NULL;
+		}
+		goto created;
+	}
+
+	/* Automatic: test the GPU driver in a separate process first (see run_gl_probe()). */
 	enum gl_probe_result probe = GL_PROBE_UNAVAILABLE;
 	struct gl_identity *probe_id = bzalloc(sizeof(struct gl_identity));
-	if (want_egl && want_osmesa)
+	if (!force_gpu)
 		probe = run_gl_probe(probe_id);
 	if (probe != GL_PROBE_PASSED)
 		probe_id->valid = false;
 
 	/*
-	 * The hang record (see watchdog_thread()) of a driver that hung in an earlier session. Not consulted when a
-	 * backend is forced: OBS_HAIKU_GL=egl uses the driver regardless (and keeps the record), the relaunch after
-	 * a hang forces osmesa. Identities are compared like with like (see hang_marker_read()): the self-test's
-	 * with the self-test's, else the one computed in this process with the one computed in OBS back then. A
-	 * match selects the CPU renderer; a mismatch means the driver stack changed, and removes the record.
+	 * The hang record (see watchdog_thread()) of a driver that hung in an earlier session. When the GPU is
+	 * forced (OBS_HAIKU_GL=gpu) it is used regardless and the record is kept; the relaunch after a hang forces
+	 * software. Identities are compared like with like (see hang_marker_read()): the self-test's with the
+	 * self-test's, else the one computed in this process with the one computed in OBS back then. A match
+	 * selects the software renderer; a mismatch means the driver stack changed, and removes the record.
 	 */
 	struct hang_marker marker = {0};
-	const bool have_marker = want_egl && (probe == GL_PROBE_PASSED || probe == GL_PROBE_UNAVAILABLE) &&
+	const bool have_marker = (probe == GL_PROBE_PASSED || probe == GL_PROBE_UNAVAILABLE) &&
 				 hang_marker_read(&marker);
 	char *marker_path = have_marker ? os_get_config_path_ptr(GL_HANG_MARKER) : NULL;
 	bool marker_match = false, marker_check_late = false;
-	if (have_marker && !want_osmesa) {
+	if (have_marker && force_gpu) {
 		blog(LOG_WARNING,
-		     "Haiku GL: the hardware driver hung in a previous session (%s); using it anyway "
-		     "(OBS_HAIKU_GL=egl)",
-		     marker_path);
+		     "Haiku GL: the GPU driver hung in a previous session (%s); using it anyway (OBS_HAIKU_GL=%s)",
+		     marker_path, forced);
 		plat->marker_preexisting = true;
 	} else if (have_marker && marker.have_probe && probe_id->valid) {
 		marker_match = probe_id->hash == marker.probe_hash;
 		if (!marker_match) {
 			blog(LOG_INFO,
 			     "Haiku GL: the driver changed since it hung in a previous session (identity %016" PRIx64
-			     ", was %016" PRIx64 "); trying the hardware driver again",
+			     ", was %016" PRIx64 "); trying the GPU driver again",
 			     probe_id->hash, marker.probe_hash);
 			hang_marker_remove();
 		}
@@ -1609,70 +1500,78 @@ extern struct gl_platform *gl_platform_create(gs_device_t *device, uint32_t adap
 
 	struct dstr hung_warning = {0};
 	dstr_printf(&hung_warning,
-		    "Haiku GL: the hardware driver hung in a previous session; using the CPU renderer. Update the "
-		    "driver or delete %s to use it again (OBS_HAIKU_GL=egl uses it for one session).",
+		    "Haiku GL: the GPU driver hung in a previous session; using the software renderer. Update the "
+		    "driver or delete %s to use it again (Settings > Advanced > Renderer: OpenGL (GPU) uses it "
+		    "regardless).",
 		    marker_path ? marker_path : GL_HANG_MARKER);
 	bool created = false;
 	if (probe == GL_PROBE_FAILED) {
-		blog(LOG_WARNING, "Haiku GL: using the CPU renderer (OSMesa) instead of the hardware OpenGL driver. "
-				  "Start OBS with OBS_HAIKU_GL=egl to use the driver anyway.");
-		created = osmesa_instead_of_egl(device, "failed the self-test");
+		blog(LOG_WARNING, "Haiku GL: using the software renderer instead of the GPU driver, which failed the "
+				  "self-test. Settings > Advanced > Renderer: OpenGL (GPU) uses the driver anyway.");
+		created = software_instead_of_gpu(device, "failed the self-test");
 	} else if (marker_match) {
 		blog(LOG_WARNING, "%s", hung_warning.array);
-		created = osmesa_instead_of_egl(device, "hung before");
-		if (created && !plat->use_osmesa)
+		created = software_instead_of_gpu(device, "hung before");
+		if (created && !plat->software)
 			plat->marker_preexisting = true;
 	} else {
-		if (want_egl) {
-			created = egl_create_and_load(device, want_osmesa);
-			if (created && probe == GL_PROBE_NO_EGL)
-				blog(LOG_WARNING, "Haiku GL: the self-test found no EGL, but OBS did; the driver is "
-						  "used untested");
-			if (created && marker_check_late) {
-				identity_compute(&plat->process_identity);
-				if (plat->process_identity.hash == marker.process_hash) {
-					blog(LOG_WARNING, "%s", hung_warning.array);
-					if (osmesa_installed()) {
-						egl_context_destroy(plat);
-						created = osmesa_instead_of_egl(device, "hung before");
-					} else {
-						blog(LOG_WARNING, "Haiku GL: OSMesa is not available; using the hardware "
-								  "driver that hung before");
-					}
-					if (created && !plat->use_osmesa)
-						plat->marker_preexisting = true;
-				} else {
-					blog(LOG_INFO,
-					     "Haiku GL: the driver changed since it hung in a previous session (identity "
-					     "%016" PRIx64 ", was %016" PRIx64 "); trying the hardware driver again",
-					     plat->process_identity.hash, marker.process_hash);
-					hang_marker_remove();
-				}
+		created = create_and_load(device, false);
+		if (created && probe == GL_PROBE_NO_EGL)
+			blog(LOG_WARNING, "Haiku GL: the self-test found no EGL, but OBS did; the driver is used "
+					  "untested");
+		if (created && marker_check_late) {
+			identity_compute(&plat->process_identity);
+			if (plat->process_identity.hash == marker.process_hash) {
+				blog(LOG_WARNING, "%s", hung_warning.array);
+				egl_context_destroy(plat);
+				plat->process_identity.valid = false;
+				created = software_instead_of_gpu(device, "hung before");
+				if (created && !plat->software)
+					plat->marker_preexisting = true;
+			} else {
+				blog(LOG_INFO,
+				     "Haiku GL: the driver changed since it hung in a previous session (identity %016" PRIx64
+				     ", was %016" PRIx64 "); trying the GPU driver again",
+				     plat->process_identity.hash, marker.process_hash);
+				hang_marker_remove();
 			}
 		}
-		if (!created && want_osmesa)
-			created = osmesa_create_and_load(device);
+		if (!created && !force_gpu) {
+			blog(LOG_INFO, "Haiku GL: no usable GPU context, using the software renderer");
+			created = create_and_load(device, true);
+		}
 	}
 	dstr_free(&hung_warning);
 	bfree(marker_path);
 
 	if (!created) {
-		blog(LOG_ERROR, "Haiku GL: no OpenGL backend available. Install Mesa: 'pkgman install mesa'");
+		blog(LOG_ERROR, "Haiku GL: no OpenGL renderer available. Renga's \"mesa\" and \"mesa_eglvnd\" "
+				"packages provide it");
 		bfree(probe_id);
 		bfree(plat);
 		device->plat = NULL;
 		return NULL;
 	}
 
+	/* both identities go into a hang record: the next launch compares like with like */
+	if (!plat->software && probe_id->valid)
+		plat->identity = *probe_id;
+	bfree(probe_id);
+
+created:;
 	const char *renderer = (const char *)glGetString(GL_RENDERER);
 	snprintf(plat->renderer, sizeof(plat->renderer), "%s", renderer ? renderer : "?");
-	blog(LOG_INFO, "Haiku GL: rendering through %s", plat->use_osmesa ? "OSMesa" : "EGL (surfaceless)");
+	blog(LOG_INFO, "Haiku GL: rendering through EGL (%s, %s mode)",
+	     plat->surface == EGL_NO_SURFACE ? "surfaceless" : "1x1 pbuffer", plat->software ? "software" : "GPU");
 	blog(LOG_INFO, "Haiku GL: %s", plat->renderer);
+	if (plat->software && !renderer_is_software(renderer))
+		blog(LOG_WARNING, "Haiku GL: the software renderer was asked for, but the driver reports \"%s\"; "
+				  "this Mesa may not honour LIBGL_ALWAYS_SOFTWARE",
+				  plat->renderer);
 
-	if (!plat->use_osmesa) {
-		/* both identities go into a hang record: the next launch compares like with like */
-		if (probe_id->valid)
-			plat->identity = *probe_id;
+	/* The GPU mode gets the hang watchdog. A GPU context that reports llvmpipe (no Vulkan GPU driver, so
+	 * Zink stepped aside) is software in fact: nothing to watch, and nothing to blame in a hang record. */
+	if (!plat->software && !renderer_is_software(renderer)) {
 		if (!plat->process_identity.valid)
 			identity_compute(&plat->process_identity);
 		if (plat->identity.valid)
@@ -1684,7 +1583,6 @@ extern struct gl_platform *gl_platform_create(gs_device_t *device, uint32_t adap
 		log_identity(LOG_DEBUG, "Haiku GL: process ", &plat->process_identity);
 		watchdog_start(plat);
 	}
-	bfree(probe_id);
 	return plat;
 }
 
@@ -1694,24 +1592,14 @@ extern void gl_platform_destroy(struct gl_platform *plat)
 		return;
 
 	watchdog_stop(plat);
-
-	if (plat->use_osmesa)
-		osmesa_context_destroy(plat);
-	else
-		egl_context_destroy(plat);
+	egl_context_destroy(plat);
 	bfree(plat);
 }
 
 extern bool gl_platform_init_swapchain(struct gs_swap_chain *swap)
 {
-	struct gl_windowinfo *wi = swap->wi;
-
-	if (swap->device->plat->use_osmesa) {
-		wi->osmesa_buffer = bzalloc((size_t)wi->cx * wi->cy * 4);
-		return true;
-	}
 	/* the context is current while swapchains are created */
-	return egl_swapchain_fbo(wi);
+	return egl_swapchain_fbo(swap->wi);
 }
 
 extern void gl_platform_cleanup_swapchain(struct gs_swap_chain *swap)
@@ -1725,16 +1613,10 @@ extern void gl_platform_cleanup_swapchain(struct gs_swap_chain *swap)
 	if (device->cur_swap == swap) {
 		/* switch away before the buffer goes */
 		device->cur_swap = NULL;
-		make_current(device);
 		bind_swapchain_framebuffer(device);
 	}
 
-	if (device->plat->use_osmesa) {
-		bfree(wi->osmesa_buffer);
-		wi->osmesa_buffer = NULL;
-	} else {
-		egl_swapchain_free(wi);
-	}
+	egl_swapchain_free(wi);
 }
 
 extern void device_enter_context(gs_device_t *device)
@@ -1774,7 +1656,7 @@ extern bool device_enum_adapters(gs_device_t *device, bool (*callback)(void *par
 
 extern void *device_get_device_obj(gs_device_t *device)
 {
-	return device->plat->use_osmesa ? (void *)device->plat->osmesa_ctx : (void *)device->plat->context;
+	return (void *)device->plat->context;
 }
 
 extern void gl_getclientsize(const struct gs_swap_chain *swap, uint32_t *width, uint32_t *height)
@@ -1802,30 +1684,11 @@ extern void gl_update(gs_device_t *device)
 	if (wi->cx == cx && wi->cy == cy)
 		return;
 
-	const uint32_t old_cx = wi->cx;
-	const uint32_t old_cy = wi->cy;
 	wi->cx = cx;
 	wi->cy = cy;
 
-	if (!device->plat->use_osmesa) {
-		/* the framebuffer object is resized on next use; rebind if it is the current target */
-		bind_swapchain_framebuffer(device);
-		return;
-	}
-
-	/* OSMesa: the old buffer is current; bind the new one before freeing the old one, and keep the old one
-	 * (and its size) if the new one cannot be bound. */
-	uint8_t *old = wi->osmesa_buffer;
-	wi->osmesa_buffer = bzalloc((size_t)cx * cy * 4);
-	if (!make_current(device)) {
-		bfree(wi->osmesa_buffer);
-		wi->osmesa_buffer = old;
-		wi->cx = old_cx;
-		wi->cy = old_cy;
-		make_current(device);
-		return;
-	}
-	bfree(old);
+	/* the framebuffer object is resized on next use; rebind if it is the current target */
+	bind_swapchain_framebuffer(device);
 }
 
 extern void device_load_swapchain(gs_device_t *device, gs_swapchain_t *swap)
@@ -1834,10 +1697,7 @@ extern void device_load_swapchain(gs_device_t *device, gs_swapchain_t *swap)
 		return;
 
 	device->cur_swap = swap;
-	if (device->plat->use_osmesa)
-		make_current(device);
-	else
-		bind_swapchain_framebuffer(device);
+	bind_swapchain_framebuffer(device);
 }
 
 extern bool device_is_present_ready(gs_device_t *device)
@@ -1853,8 +1713,7 @@ extern void device_present(gs_device_t *device)
 		return;
 
 	struct gl_windowinfo *wi = swap->wi;
-	const bool osmesa_backend = device->plat->use_osmesa;
-	if (osmesa_backend ? !wi->osmesa_buffer : !egl_swapchain_fbo(wi))
+	if (!egl_swapchain_fbo(wi))
 		return;
 
 	const uint32_t cx = wi->cx;
@@ -1874,19 +1733,12 @@ extern void device_present(gs_device_t *device)
 	 * both are simply left at 0 here. */
 	glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 	glPixelStorei(GL_PACK_ALIGNMENT, 4);
-	if (osmesa_backend) {
-		/* OSMesa's default framebuffer is single buffered */
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-		glReadBuffer(GL_FRONT);
-	} else {
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, wi->fbo);
-		glReadBuffer(GL_COLOR_ATTACHMENT0);
-	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, wi->fbo);
+	glReadBuffer(GL_COLOR_ATTACHMENT0);
 
 	glReadPixels(0, 0, (GLsizei)cx, (GLsizei)cy, GL_BGRA, GL_UNSIGNED_BYTE, wi->readback);
 
-	if (!osmesa_backend)
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 
 	if (!gl_success("glReadPixels"))
 		return;

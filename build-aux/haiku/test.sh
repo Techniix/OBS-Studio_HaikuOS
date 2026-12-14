@@ -7,8 +7,8 @@
 #   --no-build  do not pull and do not build; test the binaries that are already there
 #   --quick     10 s recordings instead of 20 s, and skip the forced-GPU run (the one most likely to hang)
 #   --keep      keep the working directory (~/obs-test-runs/<time>: throwaway OBS configurations, unzipped report)
-#   --no-gpu    never touch the GPU: no self-test, no forced EGL run, the default run uses OBS_HAIKU_GL=osmesa
-#   --gpu-only  only the GPU steps (self-test, default renderer, forced EGL); skips the CPU-only OBS run
+#   --no-gpu    never touch the GPU: no self-test, no forced-GPU run, the default run uses OBS_HAIKU_GL=software
+#   --gpu-only  only the GPU steps (self-test, default renderer, forced GPU); skips the software-only OBS run
 #   --yes       do not wait 5 s after the GPU warning
 #
 # Run it from a Terminal inside the desktop session (OBS needs the app_server). It needs no interaction: OBS
@@ -17,9 +17,9 @@
 # What it does, safest first, each step with its own log, a time limit and a checkpoint (see below):
 #   1. system facts (packages, accelerants, Vulkan ICDs, environment, syslog)
 #   2. git pull --ff-only (skipped on a dirty tree) and build-aux/haiku/build.sh
-#   3. OBS with OBS_HAIKU_GL=osmesa (CPU renderer, the GPU is not touched at all)
+#   3. OBS with OBS_HAIKU_GL=software (llvmpipe on the CPU, the GPU is not touched at all)
 #   4. the GL driver self-test (obs-haiku-gl-probe) on the GPU, cheapest pattern first, one feature at a time
-#   5. OBS with the default renderer, then OBS with OBS_HAIKU_GL=egl (forced GPU) last
+#   5. OBS with the default renderer, then OBS with OBS_HAIKU_GL=gpu (forced GPU) last
 #      (each OBS run records a known scene from a throwaway configuration: XDG_CONFIG_HOME points into the
 #      working directory; the real ~/config/settings/obs-studio is never written, see test/make-config.sh)
 #   6. crash reports written while it ran
@@ -492,7 +492,7 @@ fi
 # ---------------------------------------------------------------------------------------------------------
 if [ -z "$REEXEC" ]; then
 	if [ "$OPT_NO_GPU" = 1 ]; then
-		echo "--no-gpu: the GPU is not used (no self-test, no EGL run; the default run uses OBS_HAIKU_GL=osmesa)."
+		echo "--no-gpu: the GPU is not used (no self-test, no GPU run; the default run uses OBS_HAIKU_GL=software)."
 	else
 		echo "WARNING: the GPU steps can freeze the whole machine on an experimental graphics driver;" \
 			"--no-gpu skips them.$([ "$OPT_YES" = 1 ] || echo ' Starting in 5 s, Ctrl-C to abort (--yes: no wait).')"
@@ -912,7 +912,7 @@ probe_on_timeout() { capture_stuck "$1" "$PROBE_DIR" "$PROBE_CUR-timeout"; }
 PROBE_TOTAL=0
 PROBE_OK=0
 PROBE_TIMEOUTS=0
-PROBE_NO_EGL=0 # runs that exited 2: no EGL display (e.g. HaikuPorts' Mesa 22), not a driver failure
+PROBE_NO_EGL=0 # runs that exited 2: no EGL display (Mesa without its EGL vendor), not a driver failure
 PROBE_BAD=""
 # probe_run <name> <args...>
 probe_run() {
@@ -1006,8 +1006,8 @@ step_probe() {
 	if [ "$PROBE_TIMEOUTS" -gt 0 ]; then
 		result "4 gl-probe" HANG "$detail"
 	elif [ "$PROBE_NO_EGL" = "$PROBE_TOTAL" ]; then
-		# nothing to test: OBS uses OSMesa on such a system (gl-haiku.c), which steps 3 and 5 cover
-		result "4 gl-probe" SKIPPED "no EGL display (exit 2 in every run), OBS renders with OSMesa; $detail"
+		# nothing to test: without EGL OBS cannot render at all, which steps 3 and 5 show
+		result "4 gl-probe" SKIPPED "no EGL display (exit 2 in every run; is mesa_eglvnd installed?); $detail"
 	elif [ "$PROBE_OK" = "$PROBE_TOTAL" ]; then
 		result "4 gl-probe" PASS "$detail"
 	else
@@ -1268,7 +1268,7 @@ obs_run() {
 	# The OBS log file and the stdout capture carry the same lines; prefer the file, fall back to stdout.
 	local logsrc=("$dir"/obs-log/*.txt)
 	[ -f "${logsrc[0]}" ] || logsrc=("$out")
-	grep -hE 'Haiku GL|Haiku EGL|OpenGL|[Rr]enderer|adapter|OSMesa|llvmpipe|zink|Zink' "${logsrc[@]}" 2>/dev/null |
+	grep -hE 'Haiku GL|Haiku EGL|OpenGL|[Rr]enderer|adapter|llvmpipe|zink|Zink' "${logsrc[@]}" 2>/dev/null |
 		head -n 200 >"$dir/gl-lines.txt"
 	grep -hiE 'CPU wait not satisfied|failed its self-test|Haiku GL watchdog:|hung in a previous session' \
 		"${logsrc[@]}" 2>/dev/null | head -n 50 >"$dir/bad-lines.txt"
@@ -1276,12 +1276,12 @@ obs_run() {
 
 	# Which renderer was really used: decided from the "Haiku GL:" lines, shown with the driver line.
 	local renderer="unknown" gl_first
-	if grep -qiE 'Haiku GL:.*(using OSMesa|falling back to OSMesa|using the CPU renderer)' "$dir/gl-lines.txt"; then
-		renderer="OSMesa (CPU)"
-	elif grep -qE 'OBS_HAIKU_GL=osmesa' "$dir/gl-lines.txt" || [ "${*#*OBS_HAIKU_GL=osmesa}" != "$*" ]; then
-		renderer="OSMesa (CPU, forced)"
-	elif grep -qE 'Haiku EGL: version' "$dir/gl-lines.txt"; then
-		renderer="EGL (hardware driver)"
+	if grep -qE 'Haiku GL: software renderer chosen' "$dir/gl-lines.txt" || [ "${*#*OBS_HAIKU_GL=software}" != "$*" ]; then
+		renderer="software (llvmpipe, forced)"
+	elif grep -qE 'Haiku GL: rendering through EGL.*software mode' "$dir/gl-lines.txt"; then
+		renderer="software (llvmpipe, fallback)"
+	elif grep -qE 'Haiku GL: rendering through EGL.*GPU mode' "$dir/gl-lines.txt"; then
+		renderer="GPU (EGL driver)"
 	fi
 	gl_first="$(grep -hE 'Loading up OpenGL|OpenGL loaded|GL_RENDERER|[Rr]enderer:' "$dir/gl-lines.txt" | head -n 1 |
 		sed 's/^[0-9:. ]*//')"
@@ -1354,7 +1354,7 @@ obs_run() {
 		if grep -qiE 'CPU wait not satisfied|Haiku GL watchdog:' "$dir/bad-lines.txt"; then
 			bad=1
 		elif [ "$name" != default ]; then
-			# In the default run a failed self-test followed by the CPU renderer is the designed
+			# In the default run a failed self-test followed by the software renderer is the designed
 			# fallback, so it is reported (bad-lines.txt, renderer) but does not fail the run.
 			bad=1
 		fi
@@ -1441,17 +1441,18 @@ step_screen_permission() {
 
 have_obs() { [ -n "$BIN" ] && [ -x "$BIN/obs" ]; }
 
-# Step 3: CPU only. OBS_HAIKU_GL=osmesa makes gl-haiku.c skip EGL entirely (no self-test either, and
-# OBS_HAIKU_GL_PROBE=0 says so explicitly): if this freezes the machine, the GPU driver is not the cause.
+# Step 3: CPU only. OBS_HAIKU_GL=software makes gl-haiku.c ask Mesa for llvmpipe, so Zink and the GPU's Vulkan
+# driver are never loaded, and skips the self-test (OBS_HAIKU_GL_PROBE=0 says so explicitly): if this freezes
+# the machine, the GPU driver is not the cause.
 step_obs_cpu() {
 	if [ "$OPT_GPU_ONLY" = 1 ]; then
-		checkpoint 3 "OBS run 'osmesa'"
-		result "3 obs-osmesa" SKIPPED "--gpu-only"
+		checkpoint 3 "OBS run 'software'"
+		result "3 obs-software" SKIPPED "--gpu-only"
 	elif ! have_obs; then
-		checkpoint 3 "OBS run 'osmesa'"
-		result "3 obs-osmesa" SKIPPED "no obs executable in ${BIN:-build/rundir/*/bin}"
+		checkpoint 3 "OBS run 'software'"
+		result "3 obs-software" SKIPPED "no obs executable in ${BIN:-build/rundir/*/bin}"
 	else
-		obs_run 3 osmesa 0 OBS_HAIKU_GL=osmesa OBS_HAIKU_GL_PROBE=0
+		obs_run 3 software 0 OBS_HAIKU_GL=software OBS_HAIKU_GL_PROBE=0
 	fi
 }
 
@@ -1461,28 +1462,28 @@ step_obs_gpu() {
 	if ! have_obs; then
 		checkpoint 5 "OBS runs on the GPU"
 		result "5 obs-default" SKIPPED "no obs executable in ${BIN:-build/rundir/*/bin}"
-		result "6 obs-egl-forced" SKIPPED "no obs executable"
+		result "6 obs-gpu-forced" SKIPPED "no obs executable"
 		return
 	fi
 	make_tone
 	if [ "$OPT_NO_GPU" = 1 ]; then
-		obs_run 5 default 1 OBS_HAIKU_GL=osmesa OBS_HAIKU_GL_PROBE=0
+		obs_run 5 default 1 OBS_HAIKU_GL=software OBS_HAIKU_GL_PROBE=0
 	else
 		obs_run 5 default 1
 	fi
 	if [ "$OPT_NO_GPU" = 1 ]; then
-		checkpoint 6 "OBS run 'egl-forced'"
-		result "6 obs-egl-forced" SKIPPED "--no-gpu"
+		checkpoint 6 "OBS run 'gpu-forced'"
+		result "6 obs-gpu-forced" SKIPPED "--no-gpu"
 	elif [ "$OPT_QUICK" = 1 ]; then
-		checkpoint 6 "OBS run 'egl-forced'"
-		result "6 obs-egl-forced" SKIPPED "--quick"
+		checkpoint 6 "OBS run 'gpu-forced'"
+		result "6 obs-gpu-forced" SKIPPED "--quick"
 	elif [ "$PROBE_TOTAL" -gt 0 ] && [ "$PROBE_NO_EGL" = "$PROBE_TOTAL" ]; then
-		# OBS_HAIKU_GL=egl without EGL ends in OBS's "failed to initialize video" box, which would be
+		# OBS_HAIKU_GL=gpu without EGL ends in OBS's "failed to initialize video" box, which would be
 		# reported as a hang
-		checkpoint 6 "OBS run 'egl-forced'"
-		result "6 obs-egl-forced" SKIPPED "no EGL display (the self-test exited 2 in every run)"
+		checkpoint 6 "OBS run 'gpu-forced'"
+		result "6 obs-gpu-forced" SKIPPED "no EGL display (the self-test exited 2 in every run)"
 	else
-		obs_run 6 egl-forced 0 OBS_HAIKU_GL=egl OBS_HAIKU_GL_WATCHDOG=0
+		obs_run 6 gpu-forced 0 OBS_HAIKU_GL=gpu OBS_HAIKU_GL_WATCHDOG=0
 	fi
 }
 

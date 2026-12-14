@@ -4,11 +4,10 @@ add_library(libobs-opengl SHARED)
 add_library(OBS::libobs-opengl ALIAS libobs-opengl)
 
 if(OS_HAIKU)
-  # libEGL comes from Mesa (22: mesa_devel, 25+: libglvnd). FindOpenGL's EGL component can't be used: it also
-  # demands GLVND's libOpenGL, which Mesa 22 doesn't have. glad brings its own EGL headers, so only the library
-  # is needed. With Mesa 22 the Haiku EGL driver is disabled at runtime and gl-haiku.c falls back to OSMesa,
-  # which it loads with dlopen().
-  # (With libglvnd installed FindOpenGL defines OpenGL::EGL itself.)
+  # libEGL comes from libglvnd (Renga: libglvnd 1.7 with Mesa 26.3's mesa_eglvnd vendor), and FindOpenGL defines
+  # OpenGL::EGL from it. glad brings its own EGL headers, so only the library is needed; the fallback below finds
+  # it by name if FindOpenGL does not define the target. gl-haiku.c uses EGL for both its GPU and its software
+  # (llvmpipe) mode.
   find_package(OpenGL REQUIRED)
   if(NOT TARGET OpenGL::EGL)
     find_library(HAIKU_EGL_LIBRARY NAMES EGL PATHS /boot/system/develop/lib /boot/system/lib REQUIRED)

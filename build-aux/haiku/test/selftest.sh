@@ -8,13 +8,13 @@
 # (the stub OBS writes its "recording" with ffmpeg). HOME is pointed at a temporary directory.
 #
 # Scenarios (the stub OBS picks its behaviour from OBS_HAIKU_GL, like the real renderer switch):
-#   mixed (default)  default run passes, osmesa run ignores SIGTERM (HANG via SIGKILL), forced EGL run stalls
+#   mixed (default)  default run passes, software run ignores SIGTERM (HANG via SIGKILL), forced GPU run stalls
 #                    (HANG); the probe's only-stage run hangs (TIMEOUT), only-stream exits 1
 #   pass             every run passes
 #   crash            the default run crashes (SIGSEGV), the rest pass
-#   quick            like pass, with --quick (forced EGL run skipped)
-#   nogpu            like pass, with --no-gpu (no probe, no EGL run, default run with OBS_HAIKU_GL=osmesa)
-#   gpuonly          like pass, with --gpu-only (no osmesa run)
+#   quick            like pass, with --quick (forced GPU run skipped)
+#   nogpu            like pass, with --no-gpu (no probe, no GPU run, default run with OBS_HAIKU_GL=software)
+#   gpuonly          like pass, with --gpu-only (no software run)
 #   freeze           a first run is killed with SIGKILL (no traps: like a hard reset) while the probe's
 #                    only-stage run is going; a second run must report it in 00-previous-incomplete/, with
 #                    the progress file naming that probe command and the fake syslog's previous boot
@@ -65,8 +65,8 @@ cat >"$BIN/obs" <<'EOF'
 # Behaviour: ok | noexit (ignores SIGTERM) | stall (stops logging and sleeps) | crash (SIGSEGV after 3 s)
 mode=ok
 case "${STUB_SCENARIO:-}:${OBS_HAIKU_GL:-}" in
-mixed:osmesa) mode=noexit ;;
-mixed:egl) mode=stall ;;
+mixed:software) mode=noexit ;;
+mixed:gpu) mode=stall ;;
 crash:) mode=crash ;;
 esac
 base="$XDG_CONFIG_HOME/obs-studio"
@@ -77,14 +77,17 @@ say() { echo "$(date +%H:%M:%S.000): $*" | tee -a "$log"; }
 say "args: $*"
 say "stub mode: $mode"
 [ -f "$base/basic/scenes/HaikuTest.json" ] && say "scene collection found"
-if [ "${OBS_HAIKU_GL:-}" = osmesa ]; then
-	say "Haiku GL: OBS_HAIKU_GL=osmesa, using OSMesa"
-elif [ "${OBS_HAIKU_GL:-}" = egl ]; then
+if [ "${OBS_HAIKU_GL:-}" = software ]; then
+	say "Haiku GL: software renderer chosen (OBS_HAIKU_GL=software)"
+	say "Haiku GL: rendering through EGL (surfaceless, software mode)"
+elif [ "${OBS_HAIKU_GL:-}" = gpu ]; then
 	say "Haiku EGL: version 1.5, vendor: Mesa Project"
+	say "Haiku GL: rendering through EGL (surfaceless, GPU mode)"
 	say "Haiku GL: driver hang watchdog disabled (OBS_HAIKU_GL_WATCHDOG=0)"
 else
 	say "Haiku GL: the OpenGL driver failed its self-test: no result after 8 s, the driver hangs"
-	say "Haiku GL: using the CPU renderer (OSMesa) instead of the hardware OpenGL driver."
+	say "Haiku GL: using the software renderer instead of the GPU driver, which failed the self-test."
+	say "Haiku GL: rendering through EGL (surfaceless, software mode)"
 fi
 say "Loading up OpenGL on adapter Mesa llvmpipe"
 start=0
