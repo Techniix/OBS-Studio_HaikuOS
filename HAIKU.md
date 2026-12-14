@@ -50,7 +50,7 @@ Column meanings:
 | --- | --- | --- | --- | --- | --- | --- |
 | Build system (`OS_HAIKU`, `cmake/haiku`) | Yes | GCC | Yes | Yes (full build on hrev60368) | – | `build.sh` turns optional features on or off from the installed packages each run |
 | libobs platform layer (paths, system info, threads, UUIDs, sleep inhibition) | Yes | GCC | Yes | Partly | – | Haiku has no idle system sleep; while recording/streaming the screen saver and display power-off are held off by resetting the input idle timer (public API, no settings changed) |
-| OpenGL renderer (EGL or OSMesa, chosen at runtime, offscreen + readback) | Yes | GCC | Yes (OSMesa) | Partly | – | Hardware EGL drivers (e.g. nvidia-haiku) are used only after passing a self-test in a separate process; a driver that hangs or misrenders falls back to OSMesa (CPU) automatically. One `glReadPixels` per displayed preview frame |
+| OpenGL renderer (Renga Mesa EGL, GPU or software mode, offscreen + readback) | Yes | clang (Renga headers) | – | – | – | GPU mode (Zink) only after passing a self-test in a separate process; a driver that hangs or misrenders falls back to the software mode (llvmpipe through the same EGL driver) automatically; Settings > Advanced > Renderer chooses Automatic, GPU or software. One `glReadPixels` per displayed preview frame. The OSMesa path that ran on stock Haiku is gone (Mesa 26 has none) |
 | Qt frontend (preview, projectors, multiview, settings) | Yes | GCC | Yes | Partly | – | Preview is painted from a CPU copy |
 | Hide OBS windows from screen capture (Settings > General) | Yes (`BScreenCapture::SetWindowHidden()`, Renga batch 5) | clang (Renga headers) | – | – | – | Off by default. Non-projector windows read as plain grey in every capture and screenshot while Renga's "Hide from capture" switch is on (its default); they stay visible on screen |
 | Global hotkeys | Yes | GCC | – | – | – | OBS "Ctrl" = Haiku Command key (Alt by default); punctuation on non-US layouts may bind to another key |
@@ -94,7 +94,7 @@ cd build/rundir/RelWithDebInfo/bin && ./obs
 | `cmake/haiku/`, `cmake/common/osconfig.cmake` | Platform detection, compiler flags, install layout, finders that fall back to bundled deps |
 | `libobs/obs-haiku.c`, `libobs/obs-haiku-be.cpp`, `libobs/util/platform-nix.c` | System info, data paths, hotkeys, platform utilities |
 | `libobs/audio-monitoring/haiku/` | Audio monitoring through `BSoundPlayer` and the mixer's per-stream routing |
-| `libobs-opengl/gl-haiku.c` | Offscreen swapchains (EGL framebuffer objects or OSMesa) with readback |
+| `libobs-opengl/gl-haiku.c` | Offscreen swapchains (EGL framebuffer objects, GPU or software mode) with readback |
 | `frontend/utility/*-haiku.cpp`, `frontend/widgets/OBSQTDisplay.*` | Frontend platform glue, preview painting |
 | `plugins/haiku-capture/` | Screen capture, window capture (`BScreenCapture`) |
 | `plugins/haiku-media/` | Audio input, desktop audio and application audio (mixer loopback), video capture devices |

@@ -10,7 +10,7 @@ cd ~/OBS-Studio_HaikuOS
 build-aux/haiku/test.sh            # pull, build, test (the build takes a while)
 build-aux/haiku/test.sh --no-build # test the existing build only
 build-aux/haiku/test.sh --quick    # shorter recordings, skips the forced-GPU run
-build-aux/haiku/test.sh --no-gpu   # never touch the GPU (CPU renderer only)
+build-aux/haiku/test.sh --no-gpu   # never touch the GPU (software renderer only)
 build-aux/haiku/test.sh --gpu-only # only the GPU steps
 ```
 
@@ -19,17 +19,17 @@ and waits 5 s, so you can press Ctrl-C and use `--no-gpu` instead (`--yes` skips
 (`--ff-only`, skipped if the tree has local changes) and builds, collects system facts (packages, accelerants,
 Vulkan ICDs, environment, syslog), and runs the tests from safest to riskiest:
 
-1. OBS with `OBS_HAIKU_GL=osmesa OBS_HAIKU_GL_PROBE=0` (CPU renderer, the GPU is not used at all);
+1. OBS with `OBS_HAIKU_GL=software OBS_HAIKU_GL_PROBE=0` (llvmpipe, the GPU is not used at all);
 2. `obs-haiku-gl-probe` on the GPU, cheapest pattern first (`--frames 16` with every optional feature off:
    `--no-stream --no-stage --no-second-display --no-handoff`), then one feature at a time, then the full
    default, with `--verbose` whenever the probe offers the option;
 3. OBS with the default renderer;
-4. OBS with `OBS_HAIKU_GL=egl OBS_HAIKU_GL_WATCHDOG=0` (forced GPU, no hang watchdog) last.
+4. OBS with `OBS_HAIKU_GL=gpu OBS_HAIKU_GL_WATCHDOG=0` (forced GPU, no hang watchdog) last.
 
 Each OBS run records a known scene (Screen Capture, a colour source, text, desktop audio) for 20 s. OBS windows
 open and close by themselves. Every step has a time limit; hangs are recorded with a thread listing and
-`listimage`, then killed. `--no-gpu` skips the self-test and the forced-EGL run and gives the default run
-`OBS_HAIKU_GL=osmesa`; `--gpu-only` skips the CPU-only run.
+`listimage`, then killed. `--no-gpu` skips the self-test and the forced-GPU run and gives the default run
+`OBS_HAIKU_GL=software`; `--gpu-only` skips the software-only run.
 
 Each OBS run uses a throwaway configuration (`XDG_CONFIG_HOME`), so your own OBS settings, profiles and scenes
 are not touched. See `build-aux/haiku/test/make-config.sh` for what it contains.
@@ -74,7 +74,7 @@ text and log lines are the most useful thing to send back.
 
 > **Renga branch.** This checklist is for the `renga` branch on Renga. Nothing changed for Renga (screen and
 > window capture, desktop and application audio, audio monitoring routing, hot-plug, the browser helper IPC and
-> crash-log lines) has been built with GCC or run yet; those sections are the first real test of that code. The
+> crash-log lines, the renderer's GPU and software modes on Renga's Mesa 26.3) has been built with GCC or run yet; those sections are the first real test of that code. The
 > status paragraph below describes the earlier build on stock Haiku.
 
 **Status (2026-11-07):** on the maintainer's machine (x86-64, RTX 5070) the port builds, starts and records an MP4
@@ -129,14 +129,16 @@ Keep the Terminal open; libobs logs to it and to `~/config/settings/obs-studio/l
     Haiku GL probe: OK: EGL 1.5, GL_VENDOR=..., GL_RENDERER=zink ..., GL_VERSION=... (60 frames 60 fps, 2560x1080 capture: 30 uploads, 2 recreations; 59 stage readbacks, 7 swapchain resizes, ... context hand-offs; init ... ms, total ... ms)
     Haiku GL: driver self-test passed (... ms)
     Haiku EGL: version 1.5, vendor: Mesa Project
-    Haiku GL: rendering through EGL (surfaceless)
+    Haiku GL: rendering through EGL (surfaceless, GPU mode)
     Haiku GL: zink Vulkan 1.x (NVIDIA GeForce RTX 5070 ...)
     Haiku GL: driver identity 0123456789abcdef (self-test), fedcba9876543210 (process)
     Haiku GL: driver hang watchdog: 15 s (OBS_HAIKU_GL_WATCHDOG=<seconds>, 0 disables it)
-  Without it (HaikuPorts Mesa 22):
-    Haiku EGL: eglInitialize failed: ...
-    Haiku GL: rendering through OSMesa
-    Haiku GL: llvmpipe (LLVM ..., 256 bits)
+  Software renderer (Settings > Advanced > Renderer, a failed self-test, or no Vulkan GPU driver):
+    Haiku GL: software renderer chosen (OBS_HAIKU_GL=software)     (only when chosen)
+    Haiku EGL: version 1.5, vendor: Mesa Project
+    Haiku GL: rendering through EGL (surfaceless, software mode)
+    Haiku GL: llvmpipe (LLVM 21..., 256 bits)
+  "1x1 pbuffer" instead of "surfaceless" means the driver lacks EGL_KHR_surfaceless_context; that is fine.
   ---------------------------------
   OBS 33.0.1... (haiku)
   CPU Name: ...
@@ -159,9 +161,9 @@ Keep the Terminal open; libobs logs to it and to `~/config/settings/obs-studio/l
 
 - [ ] **Driver self-test.** On a driver that hangs (like nvidia-haiku before its fence fix), OBS still starts:
       after up to 8 s the log shows `Haiku GL: the OpenGL driver failed its self-test: ...` and
-      `using the CPU renderer (OSMesa)`, and the preview works. If the probe got stuck in a call, the lines
+      `using the software renderer instead of the GPU driver`, and the preview works. If the probe got stuck in a call, the lines
       before it include `Haiku GL probe: STALL: frame ... [render]: <step> has not returned after 4.0 s`; the last
-      STALL line names the call. `ps | grep gl-probe` shows no leftover probe. With `OBS_HAIKU_GL=egl` the test is
+      STALL line names the call. `ps | grep gl-probe` shows no leftover probe. With `OBS_HAIKU_GL=gpu` the test is
       skipped (and the driver hang reproduces). On a healthy driver `driver self-test passed (... ms)` is about
       1000-1500 ms (60 frames at 60 fps plus EGL initialisation).
 - [ ] **The probe by hand** (in `bin/`): `./obs-haiku-gl-probe; echo $?` prints `OK: ...` and 0.
@@ -175,14 +177,16 @@ Keep the Terminal open; libobs logs to it and to `~/config/settings/obs-studio/l
       context for 15 s`, the driver and its identities, and `recorded the hang in .../obs-studio/haiku-gl-hang`,
       and an alert "The graphics driver stopped responding." appears. Enter or Escape picks **Keep waiting**.
   - [ ] **Keep waiting**: OBS stays frozen; the alert comes back after a minute.
-  - [ ] **Restart with CPU renderer**: OBS closes and starts again within a few seconds (it shows the
-        unclean-shutdown dialog); the new log shows `rendering through OSMesa`. The scene collection is
+  - [ ] **Restart with software renderer**: OBS closes and starts again within a few seconds (it shows the
+        unclean-shutdown dialog); the new log shows `rendering through EGL (..., software mode)` and
+        `llvmpipe`. The scene collection is
         intact; a recording that was running may be incomplete.
-  - [ ] Starting OBS normally afterwards keeps the CPU renderer and logs `Haiku GL: the hardware driver hung in
-        a previous session; using the CPU renderer. Update the driver or delete .../haiku-gl-hang ...`.
-        `OBS_HAIKU_GL=egl ./obs` uses the driver (and the hang can be reproduced). Deleting the file, or a driver
+  - [ ] Starting OBS normally afterwards keeps the software renderer and logs `Haiku GL: the GPU driver hung in
+        a previous session; using the software renderer. Update the driver or delete .../haiku-gl-hang ...`.
+        `OBS_HAIKU_GL=gpu ./obs` (or Renderer: OpenGL on the GPU) uses the driver (and the hang can be
+        reproduced). Deleting the file, or a driver
         update, brings the GPU back: after an update the log shows `the driver changed since it hung in a
-        previous session ...; trying the hardware driver again` and the file is gone.
+        previous session ...; trying the GPU driver again` and the file is gone.
   - [ ] No false alarms: with the hardware driver and the watchdog on, leave OBS idle and minimised for a few
         minutes, record for a few minutes and stop, open and close the properties of a Screen Capture source,
         and attach `Debugger` to OBS and let it sit stopped for 30 s, then continue: no `Haiku GL watchdog:`
@@ -190,7 +194,11 @@ Keep the Terminal open; libobs logs to it and to `~/config/settings/obs-studio/l
   - [ ] `OBS_HAIKU_GL_WATCHDOG=0` disables the watchdog (`driver hang watchdog disabled`); `=5` makes it fire
         after 5 s. Loading a large scene collection at startup must not trigger it.
 
-To test the software path on an NVIDIA machine too, start OBS once with `OBS_HAIKU_GL=osmesa ./obs`.
+- [ ] **Renderer setting.** *Settings → Advanced → Video → Renderer* lists Automatic, OpenGL on the GPU and
+      OpenGL in software. Changing it asks for a restart; after it the log says `Renderer: software (Settings >
+      Advanced)` and `software mode` with `llvmpipe` (or `GPU mode` with `zink` for the GPU). Starting with
+      `OBS_HAIKU_GL=gpu ./obs` overrides the setting and logs `from the environment`.
+- [ ] `./obs-haiku-gl-probe --software` passes and reports `GL_RENDERER=llvmpipe ...`.
 
 **If OBS fails to start** with "Failed to initialize video" or similar, look for `Haiku EGL:` /
 `Haiku GL:` lines in the Terminal output (see the troubleshooting table in `BUILDING.md`).

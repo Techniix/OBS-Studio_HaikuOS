@@ -40,6 +40,8 @@ that file are kept consistent.
 | O-19 | Refuse oversize UNIX datagram/seqpacket messages with EMSGSIZE | Platform | 3 | Landed (`a220f582`) | F-58 follow-up |
 | O-20 | A timeout for VirtualCameraFeeder::WriteFrame() | Virtual camera | 3 | Landed (`677afa3d`) | F-58 follow-up |
 | O-21 | Recording size once per team for the recording indicator | Capture | 3 | Landed (`b734d8f4`) | F-59 follow-up |
+| O-22 | FFmpeg 8 for ports: OBS 33 cannot build against ffmpeg6 | Packaging | 1 | Proposed | – |
+| O-23 | Make `LIBGL_ALWAYS_SOFTWARE` and EGL without a window a documented interface | Rendering | 2 | Proposed | – |
 
 **Schedule (Renga, 2026-11-11).** O-1 to O-9, O-12 and O-13 are accepted as roadmap batch F-58, after the
 Media Kit is finished, in this order: O-1; O-7 with O-6 (including an asynchronous
@@ -259,6 +261,36 @@ if practical, would let OBS's main codecs be tested end to end. OBS tests with V
   `total_team`/`total_bytes`. OBS reports the bytes written by its recording outputs once a second while a
   capture source is capturing (`plugins/haiku-capture/capture-source.cpp`, `report_recording_size()`).
 
+### O-22 FFmpeg 8 for ports
+
+- **Need.** Renga's note of 2026-12-13 asks OBS to build against `ffmpeg6_devel` 6.1.6-101. OBS 33 cannot:
+  `libobs`, the frontend, `obs-ffmpeg`, `ffmpeg-mux` and `media-playback` all call `find_package(FFmpeg 8.0 ...)`,
+  upstream, and use FFmpeg 8 APIs. Lowering that is a port of OBS back to an older FFmpeg, not a build option.
+- **Today.** OBS builds against HaikuPorts' `ffmpeg8_devel`. ffmpeg8's libraries have their own sonames
+  (`libavcodec.so.62` and so on) and sit next to Renga's ffmpeg6 (`.so.60`); only the `_devel` packages conflict,
+  so a build machine has `ffmpeg8_devel` instead of `ffmpeg6_devel`. Nothing replaces a Renga package.
+- **Proposed.** One of: (a) Renga confirms that HaikuPorts' `ffmpeg8` next to its own `ffmpeg6` is the supported
+  setup for ports that need FFmpeg 8, and says so in PORTING.md; or (b) RengaPorts builds `ffmpeg8` with the
+  `renga_package` marker (same patches as ffmpeg6 where they apply), so OBS's package depends only on Renga's
+  repositories. (b) is what a RengaPorts package of OBS (PLAN.md, item 11) would want.
+- **Why priority 1.** Without an answer the port either keeps a HaikuPorts dependency that Renga may pin away,
+  or cannot follow the note.
+
+### O-23 Software OpenGL on request, and EGL without a window
+
+- **Need.** Mesa 26 has no OSMesa, so OBS's software renderer is now Renga's Haiku EGL driver with
+  `LIBGL_ALWAYS_SOFTWARE=1` set before `eglInitialize()` (llvmpipe; Zink and the Vulkan driver are never loaded).
+  That behaviour comes from Renga's mesa patch "egl/haiku: Zink when there is a Vulkan GPU, else the software
+  rasteriser" (it also honours `GALLIUM_DRIVER`), but PORTING.md does not list it. OBS also renders without a
+  window: it makes the context current surfaceless if the driver offers `EGL_KHR_surfaceless_context`, else with
+  a 1x1 pbuffer (Renga's mesa patch "egl/haiku, hgl: make pbuffers work without a window").
+- **Proposed.** List both in PORTING.md as supported: (1) `LIBGL_ALWAYS_SOFTWARE=1` (and `GALLIUM_DRIVER=llvmpipe`)
+  before `eglInitialize()` gives llvmpipe even with a Vulkan GPU driver installed, and a display terminated and
+  initialised again re-reads it; (2) whether the Haiku EGL driver advertises `EGL_KHR_surfaceless_context`, and
+  that windowless pbuffers work. A test for each in the sweep would keep them working.
+- **Why.** OBS's protection against GPU driver hangs (Q-1) depends on (1). If either changes without notice, OBS
+  loses its fallback. Not a blocker: both work in the current recipe, as far as the source shows (not yet run).
+
 ### Renga batch 5 (2026-11-20, `49102adf`): hide from capture, streamer mode, crash-safe recordings
 
 Not OBS requests; Renga's notes for recorders. How OBS uses them:
@@ -289,13 +321,15 @@ Not OBS requests. Reconciled 2026-12-14:
 
 - **Mesa 26.3.0 and libglvnd 1.7.0 in the image** (`7198d1ff62`, image 2026.11.28-batch15). Affects OBS:
   Mesa removed OSMesa upstream (25.1) and the image no longer has `mesa_swpipe`, so OBS's OSMesa fallback (and
-  `OBS_HAIKU_GL=osmesa`, `test.sh --no-gpu`) has nothing to load. To do: software rendering through EGL and
-  llvmpipe, and dropping the Mesa 22 code and text (docs/haiku/PLAN.md, items 1 and 2).
-- **ffmpeg6 6.1.6-101 in the image** (`50124e7e83`, image 2026.12.05-batch17). To do: build against
-  `ffmpeg6_devel` from RengaPorts instead of HaikuPorts' `ffmpeg8_devel` (PLAN.md, item 3).
+  `OBS_HAIKU_GL=osmesa`, `test.sh --no-gpu`) has nothing to load. Done 2026-12-14: the software renderer is
+  now the same EGL driver with `LIBGL_ALWAYS_SOFTWARE=1` (llvmpipe), and the Mesa 22 code and text are gone
+  (`libobs-opengl/gl-haiku.c`; O-23 asks Renga to document what it relies on).
+- **ffmpeg6 6.1.6-101 in the image** (`50124e7e83`, image 2026.12.05-batch17). OBS 33 requires FFmpeg 8 and
+  cannot build against it; see O-22.
 - **Xwayland on by default** (`1c67ef6eb3` and following; `DISPLAY` is now set). The frontend never picks an
-  X11 or Wayland path on Haiku (`OBSApp::OBSInit()`); the EGL display is still `EGL_DEFAULT_DISPLAY` and will
-  ask for the surfaceless platform by name (PLAN.md, item 2).
+  X11 or Wayland path on Haiku (`OBSApp::OBSInit()`). The EGL display stays `EGL_DEFAULT_DISPLAY`: Renga's
+  Mesa is built with the Haiku platform only (`-Dplatforms=haiku` in the RengaPorts recipe), so there is no X11 or
+  surfaceless platform it could pick, whatever `DISPLAY` says.
 - **Sound card clock after a stop or unplug** (`0064f19be0`). Checked: OBS has no resync or restart workaround
   for it. The loopback's guard against an implausible mixer time stays as general protection.
 - **Volume ramps, clock-drift warm-up, crash reports with registers.** No OBS change.

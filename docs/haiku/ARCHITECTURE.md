@@ -110,25 +110,38 @@ looper thread. OBS renders every display (preview, projectors, multiview, proper
 one graphics thread, and the frontend's widgets are Qt widgets rather than BViews. Rendering straight into
 them isn't possible.
 
-Instead every swapchain renders offscreen and the result is handed to the widget. Two Mesa backends provide
-the offscreen buffers, chosen at startup (`OBS_HAIKU_GL=egl|osmesa` forces one):
+Instead every swapchain renders offscreen and the result is handed to the widget. Renga's Mesa (RengaPorts
+`mesa` 26.3 with `mesa_eglvnd` and `libglvnd` 1.7, in the image since batch 15) has one EGL driver for Haiku. Its
+Gallium screen is Zink on the GPU's Vulkan driver when there is one (NVK on NVIDIA, through Quasar), and llvmpipe
+on the CPU otherwise, or when `LIBGL_ALWAYS_SOFTWARE` is set before `eglInitialize()` (Renga's mesa patch
+"egl/haiku: Zink when there is a Vulkan GPU, else the software rasteriser"). OBS uses that driver in two modes,
+chosen at startup:
 
-| Backend | Mesa version | How |
+| Mode | When | How |
 | --- | --- | --- |
-| EGL, surfaceless | Mesa 25+ (`mesa_eglvnd` + `libglvnd`, not yet published by HaikuPorts), or the Zink-on-NVK stack of the nvidia-haiku driver (`quasar` package) | One surfaceless EGL context; each swapchain is a framebuffer object with a color renderbuffer |
-| OSMesa | Mesa 22.0.5 (current HaikuPorts `mesa`) | One OSMesa context; each swapchain is a memory buffer bound with `OSMesaMakeCurrent()` |
+| GPU | Automatic, after the driver passed the self-test; or Settings > Advanced > Renderer: OpenGL on the GPU | Whatever screen the driver picks (Zink on the GPU, llvmpipe without a Vulkan GPU driver); hang watchdog on |
+| Software | Self-test failed, a recorded hang, or Renderer: OpenGL in software | `LIBGL_ALWAYS_SOFTWARE=1` before `eglInitialize()`: llvmpipe, and Zink and the Vulkan driver are never loaded |
 
-Mesa 22.0.5 ships `libEGL`, but HaikuPorts patches its Haiku EGL driver to fail `eglInitialize()` ("Does not
-work"), so EGL is tried first and OSMesa is the fallback.
+The setting (`Video/HaikuRenderer` in `global.ini`: `auto`, `gpu`, `software`) becomes `OBS_HAIKU_GL` at startup
+(`OBSApp::OBSInit()`), which `gl-haiku.c` reads; a value already in the environment wins. The earlier values
+`egl` and `osmesa` are still understood as `gpu` and `software`. Mesa 26 has no OSMesa (removed upstream in 25.1),
+so the software mode is EGL too; the `main` branch (stock Haiku, Mesa 22) keeps OSMesa.
+
+In both modes there is one desktop OpenGL 3.3 core context with no window surface: it is made current
+surfaceless (`EGL_KHR_surfaceless_context`) or, if the driver lacks that extension, with a 1x1 pbuffer (Renga's
+mesa patch "egl/haiku, hgl: make pbuffers work without a window"). Each swapchain is a framebuffer object with a
+color renderbuffer. The EGL display is `EGL_DEFAULT_DISPLAY`: Renga's Mesa is built with the Haiku platform only
+(`-Dplatforms=haiku`), so `DISPLAY` (Xwayland, on by default since batch 17) and `EGL_PLATFORM` cannot send it to
+X11 or Wayland.
 
 **Driver self-test.** A hardware driver can initialise fine and then hang or misrender once real work starts
 (the nvidia-haiku Zink/NVK stack hung on a GPU fence in OBS's first frames, and later when a Screen Capture source
-was added). Unless `OBS_HAIKU_GL` forces a backend, `gl-haiku.c` first runs `obs-haiku-gl-probe`
+was added). In automatic mode, `gl-haiku.c` first runs `obs-haiku-gl-probe`
 (`libobs-opengl/haiku-gl-probe/`, installed next to `obs`) as a separate process, with a timeout (8 s,
-`OBS_HAIKU_GL_PROBE_TIMEOUT=<seconds>`). Pass: EGL is used. Hang, crash, wrong pixels: the probe is killed, the
-reason is logged and OBS uses OSMesa, so a young or broken driver costs speed, not a frozen OBS. No EGL at all
-(HaikuPorts' Mesa 22): the probe exits at once with status 2 and the normal EGL attempt fails fast into OSMesa.
-Missing probe: EGL untested, as before. It runs at every launch, so a driver update is always re-tested;
+`OBS_HAIKU_GL_PROBE_TIMEOUT=<seconds>`). Pass: the GPU mode is used. Hang, crash, wrong pixels: the probe is
+killed, the reason is logged and OBS uses the software mode, so a young or broken driver costs speed, not a frozen
+OBS. No EGL at all (no `mesa_eglvnd`): the probe exits at once with status 2, and OBS cannot render either.
+Missing probe: the GPU is used untested. It runs at every launch, so a driver update is always re-tested;
 `OBS_HAIKU_GL_PROBE=0` skips it. The probe also reports the driver's identity (below).
 
 The probe does, call for call, what libobs-opengl does with a Screen Capture source in the scene and a recording
@@ -154,7 +167,7 @@ Run by hand, the probe is a reproduction tool for driver work:
 ```
 obs-haiku-gl-probe [--frames N] [--fps N] [--size WxH] [--canvas WxH] [--no-stream] [--no-stage]
                    [--no-second-display] [--no-handoff] [--fences] [--stall SECONDS] [--timeout SECONDS]
-                   [--verbose]
+                   [--software] [--verbose]
 ```
 
 | Option | Effect |
@@ -170,6 +183,7 @@ obs-haiku-gl-probe [--frames N] [--fps N] [--size WxH] [--canvas WxH] [--no-stre
 | `--fences` | wait for a fence after the output frame and after the displays (OBS never does; for comparison) |
 | `--stall SECONDS` | report a step that has not returned after this long and exit 5 (default 5; `0` never) |
 | `--timeout SECONDS` | `alarm()` after this long plus 5 s (default 30; `0` never) |
+| `--software` | set `LIBGL_ALWAYS_SOFTWARE=1` first: the same pattern on llvmpipe, OBS's software mode |
 | `--verbose` | print every step before it runs (`frame 12 [render]: download_frame(): glMapBuffer(...)`) |
 
 Exit status: 0 pass, 1 usage, 2 no EGL display, 3 no usable OpenGL 3.3 core context, 4 wrong pixels or a GL
@@ -181,7 +195,8 @@ switch parts off one at a time, for example `--no-stage`, then `--no-handoff --n
 `--no-stream`; `--fps 0` versus the default shows whether real-time pacing matters, `--fences` whether explicit
 fence waits hide the problem, `--frames 600` gives a 10 s sustained run.
 
-**Driver hang watchdog.** A driver can still hang on a path the probe does not reach. With EGL, every
+**Driver hang watchdog.** A driver can still hang on a path the probe does not reach. In the GPU mode (unless the
+driver reports llvmpipe, which happens without a Vulkan GPU driver), every
 `device_enter_context()` (called once per outermost `gs_enter_context()`, under libobs's graphics mutex) records
 the thread, the time and a hold sequence number, and `device_leave_context()` clears the time; a watchdog thread
 samples them once a second. A hold is declared a driver hang only if, for 15 s (`OBS_HAIKU_GL_WATCHDOG=<seconds>`,
@@ -204,12 +219,12 @@ On a hang it logs `Haiku GL watchdog: the graphics driver stopped responding: ..
 `GL_RENDERER` and both driver identities, writes the hang record `~/config/settings/obs-studio/haiku-gl-hang` at
 once (a GPU hang may need a reset) and shows a native alert ("The graphics driver stopped responding. ...").
 The alert is modal for OBS's windows only and never acts by itself; its default button (Enter, Escape) is
-**Keep waiting**, the other is **Restart with CPU renderer**, or **Quit OBS** without libOSMesa. Keep waiting asks
+**Keep waiting**, the other is **Restart with software renderer**. Keep waiting asks
 again after a minute at the earliest. If the driver recovers, the alert closes, the record is removed again (unless
 it existed before this session) and nothing else happens. Restart starts `/bin/sh` with `load_image()` (a new
 team, not a fork of the hung one); it waits for the hung team to end (at most 20 s, so OBS's single-instance lock
 is free) and runs the same executable with the arguments libobs saved from `main()` (`obs_get_cmdline_args()`,
-each passed as its own word) and `OBS_HAIKU_GL=osmesa`, so the new instance does not touch the hung driver at all.
+each passed as its own word) and `OBS_HAIKU_GL=software`, so the new instance does not touch the GPU at all.
 OBS then ends its own team (`kill_team()`), which also ends the thread stuck in the driver. The new instance
 shows OBS's unclean-shutdown dialog. Without a `BApplication` no alert is shown and OBS keeps waiting (the log
 still has the details).
@@ -223,30 +238,19 @@ belongs to the GL/Vulkan stack (path contains `/vulkan`, `libvulkan`, `libEGL`, 
 the record holds both: `identity` from the probe and `process-identity` computed in OBS once EGL is up (always).
 At startup, with nothing forced, the record is compared like with like: the probe's identity with `identity` if
 the probe passed and the record has one, otherwise OBS's own identity with `process-identity`. A match makes OBS
-use OSMesa and logs, at every such start, `Haiku GL: the hardware driver hung in a previous session; using the CPU
-renderer. Update the driver or delete <path> to use it again (OBS_HAIKU_GL=egl uses it for one session).`; a
-mismatch means the driver stack changed: the record is removed and EGL is used. A record with only a probe
-identity while the probe did not run is honoured (logged). `OBS_HAIKU_GL=egl` ignores the record and keeps it.
-The record is written to a temporary file, synced and renamed into place. Without OSMesa (Mesa 25 alone) the
-driver is used anyway, with a warning.
+use the software mode and logs, at every such start, `Haiku GL: the GPU driver hung in a previous session; using
+the software renderer. ...`; a mismatch means the driver stack changed: the record is removed and the GPU is used.
+A record with only a probe identity while the probe did not run is honoured (logged). Renderer: OpenGL on the GPU
+(`OBS_HAIKU_GL=gpu`) ignores the record and keeps it. The record is written to a temporary file, synced and renamed
+into place. If even the software mode cannot be created, the GPU is used anyway, with a warning.
 
-**OSMesa.** HaikuPorts builds Mesa 22 with `-Dosmesa=true` on the
-llvmpipe (`swrast` + LLVM) driver, which provides OpenGL 3.3 core and beyond. `libOSMesa` is loaded with
-`dlopen()` (Mesa 25 no longer has it), so one binary works with either Mesa.
-
-EGL pbuffers are deliberately not used: Mesa's Haiku EGL driver reads the size of every surface it makes current from
-the surface's window (`BitmapHook`), and a pbuffer has none. Instead the context is made current without a surface
-and `libobs-opengl/gl-subsystem.c` asks `gl_platform_default_framebuffer()` (a Haiku-only hook) for the framebuffer
+`libobs-opengl/gl-subsystem.c` asks `gl_platform_default_framebuffer()` (a Haiku-only hook) for the framebuffer
 object that stands for "framebuffer 0" of the current swapchain.
 
-Nothing is decided at build time: the same build uses EGL on a machine with a working Mesa EGL (e.g. NVIDIA GPUs with
-nvidia-haiku) and OSMesa everywhere else.
-
-1. One context (desktop OpenGL 3.3 core). A 1×1 surface/buffer is current when no swapchain is.
-2. Each swapchain gets its own framebuffer object or OSMesa buffer the size of the widget. `device_load_swapchain()` makes it
-   current, so OBS's "render to framebuffer 0" lands in it. `device_resize()` → `gl_update()` reallocates it.
-3. `device_present()` reads it back with `glReadPixels(GL_BGRA)` (from the swapchain's framebuffer object, or `GL_FRONT` of
-   the single-buffered OSMesa framebuffer) and calls `gs_window.present(param, top_row, width, height, stride)` with
+1. One context (desktop OpenGL 3.3 core), current surfaceless or with its 1x1 pbuffer.
+2. Each swapchain gets its own framebuffer object the size of the widget. `device_load_swapchain()` binds it, so
+   OBS's "render to framebuffer 0" lands in it. `device_resize()` → `gl_update()` resizes it on next use.
+3. `device_present()` reads it back with `glReadPixels(GL_BGRA)` from the swapchain's framebuffer object and calls `gs_window.present(param, top_row, width, height, stride)` with
    the rows as GL returns them (bottom-up): `top_row` points at the last row in memory and `stride` is negative, so
    the consumer's row copy (`OBSQTDisplay::HaikuPresent()`) flips the image.
 
@@ -654,7 +658,7 @@ Decisions taken during the port, with the reasons, so they can be revisited:
 
 | Decision | Reason |
 | --- | --- |
-| Render every display into its own offscreen buffer (EGL pbuffer or OSMesa) and read it back | Haiku EGL window surfaces belong to BViews driven by their window thread; OBS renders all displays from one graphics thread into Qt widgets. |
+| Render every display into its own offscreen buffer (a framebuffer object) and read it back | Haiku EGL window surfaces belong to BViews driven by their window thread; OBS renders all displays from one graphics thread into Qt widgets. |
 | Browser rendering in a helper process | Crash isolation (WebKit). A sealed memfd per buffer size keeps the per-frame cost at one copy and lets OBS trust nothing a page could shape. |
 | Desktop audio as a mixer loopback, not a node in the playback path | Renga's mixer offers loopbacks as Media Kit sources; nothing has to be restored if OBS dies. |
 | Monitoring through the system mixer with its routes by device name | The mixer already mixes, converts, routes and follows hot-plug; OBS only chooses the output. |
@@ -665,7 +669,7 @@ Decisions taken during the port, with the reasons, so they can be revisited:
 | Window capture as a labelled screen-region capture | No per-window buffers exist in the app_server until the compositor (F-33); this is the closest faithful behavior. |
 | Bundle libraries missing from HaikuPorts, patching copies at configure time | No feature has to be disabled, the submodules stay pristine, and system packages win as soon as they exist. |
 | Haiku modifier convention (Ctrl = Command) | Matches Haiku's Qt plugin, so hotkeys captured in the UI are the ones polled. |
-| EGL first, OSMesa fallback, OSMesa loaded at runtime | The Mesa HaikuPorts ships today (22.0.5) has EGL disabled; Mesa 25 has working EGL but no OSMesa. Supporting both means OBS works now and keeps working after the Mesa update. |
+| One EGL driver, GPU or software mode (`LIBGL_ALWAYS_SOFTWARE`) | Renga's Mesa 26.3 has no OSMesa; its Haiku EGL driver gives llvmpipe on request, so the software fallback needs no second library and never loads Zink or the Vulkan driver. |
 | Warnings not treated as errors | Haiku headers and GCC produce warnings upstream CI never sees. |
 
 ## 15. haiku-video-accel: hardware encoding
