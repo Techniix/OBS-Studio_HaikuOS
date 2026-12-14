@@ -1,15 +1,24 @@
 #!/bin/bash
-# Installs the HaikuPorts packages needed to build OBS Studio on Haiku (x86_64).
+# Installs the packages needed to build OBS Studio on Renga (x86_64): Renga's own (RengaPorts) where Renga
+# ships one, HaikuPorts for the rest. Never installs a replacement for a Renga package.
 # Usage: build-aux/haiku/install-deps.sh [--optional]
 
 set -u
 
+# Notes on the list:
+#  - Mesa: Renga's mesa 26.3 and libglvnd 1.7 (RengaPorts, in the image since batch 15). OBS renders through
+#    its EGL vendor (mesa_eglvnd): Zink on the GPU, or llvmpipe for the software renderer. There is no OSMesa
+#    any more, and mesa_swpipe is gone.
+#  - FFmpeg: OBS 33 requires FFmpeg 8 (find_package(FFmpeg 8.0)). Renga's image carries ffmpeg6 6.1.6 for the
+#    system's own use; ffmpeg8 comes from HaikuPorts and its libraries live next to ffmpeg6's (different
+#    sonames). See RENGA-REQUESTS.md, O-22. If pkgman reports a conflict between ffmpeg6_devel and
+#    ffmpeg8_devel, uninstall ffmpeg6_devel (only the headers; ffmpeg6 itself stays).
 REQUIRED=(
 	cmake ninja pkgconfig
 	ffmpeg8_devel x264_devel jansson_devel curl_devel mbedtls3_devel zlib_devel uthash
 	qt6_base_devel qt6_svg_devel
 	haiku_devel
-	mesa_devel
+	mesa_devel mesa_eglvnd libglvnd_devel
 	freetype_devel fontconfig_devel
 	nlohmann_json libdatachannel_devel
 )
@@ -43,14 +52,6 @@ if ! pkgman install -y "${REQUIRED[@]}"; then
 		exit 1
 	fi
 fi
-
-# The Gallium software pipe renderer is a sub-package of the Mesa 22 recipe only (Mesa 25 replaces it with
-# mesa_eglvnd), so it is not required: asking for it on a system with Mesa 25 would fail the required list.
-pkgman install -y mesa_swpipe >/dev/null 2>&1 && echo "==> Mesa software pipe renderer (mesa_swpipe) installed"
-
-# Mesa 25 adds EGL for Haiku (mesa_eglvnd + libglvnd). It isn't published yet; OBS uses OSMesa from Mesa 22
-# until it is, and picks EGL up automatically once these packages exist.
-pkgman install -y mesa_eglvnd libglvnd_devel >/dev/null 2>&1 && echo "==> Mesa EGL (mesa_eglvnd) installed"
 
 echo "==> Installing recommended packages (one at a time, failures are not fatal)"
 for p in "${RECOMMENDED[@]}"; do

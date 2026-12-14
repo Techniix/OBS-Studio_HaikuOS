@@ -38,7 +38,7 @@ Or by hand:
 | Toolchain | `cmake ninja pkgconfig` (GCC comes with Haiku) |
 | Core | `ffmpeg8_devel x264_devel jansson_devel curl_devel mbedtls3_devel zlib_devel uthash` |
 | UI | `qt6_base_devel qt6_svg_devel` |
-| Rendering | `mesa_devel mesa_swpipe` (Mesa 22: OSMesa; Mesa 25+: also `mesa_eglvnd libglvnd_devel`) |
+| Rendering | `mesa_devel mesa_eglvnd libglvnd_devel` (Renga's Mesa 26.3 and libglvnd 1.7) |
 | Text source | `freetype_devel fontconfig_devel` |
 | Plugin manager, WebRTC | `nlohmann_json libdatachannel_devel` |
 | Scripting (optional) | `luajit_devel swig python3.12` |
@@ -47,12 +47,12 @@ Or by hand:
 | Browser source and docks | `haikuwebkit_devel` |
 | FDK AAC encoder (optional) | `fdk_aac_devel` |
 
-OBS 33 needs FFmpeg 8 (`ffmpeg8_devel`). If `pkgman` reports a conflict with an older `ffmpeg*_devel`
-package, uninstall that one first.
+OBS 33 needs FFmpeg 8 (`ffmpeg8_devel`, from HaikuPorts). Renga's image carries ffmpeg6 6.1.6 for the system's own
+use; ffmpeg8's libraries sit next to it (different sonames). If `pkgman` reports a conflict with
+`ffmpeg6_devel`, uninstall that one first (only the headers). See RENGA-REQUESTS.md, O-22.
 
-OBS renders through Mesa's OSMesa library (Mesa 22.0.5, the current HaikuPorts version, has its Haiku EGL driver
-disabled). When HaikuPorts publishes Mesa 25 with `mesa_eglvnd`, OBS uses EGL instead, without rebuilding; the
-install script installs it automatically once it exists.
+OBS renders through Renga's Mesa EGL driver: Zink on the GPU, or llvmpipe on the CPU for the software renderer
+(Settings > Advanced > Renderer). There is no OSMesa in Mesa 26.
 
 `haikuwebkit` (the engine of WebPositive) is part of a standard Haiku install; `haikuwebkit_devel` adds the headers
 and libraries the browser helper links against.
@@ -131,8 +131,8 @@ cmake --install build
 | `Could not find ... "MbedTLS"` | Install `mbedtls3_devel` (OBS needs mbedTLS 3, not 2). |
 | `Could NOT find SIMDe` | The `deps/simde` submodule is missing, see step 1. |
 | `Could not find ... "LibDataChannel"` | Install `libdatachannel_devel` or pass `-DENABLE_WEBRTC=OFF`. |
-| Log says `Haiku EGL: eglInitialize failed` | Expected with Mesa 22; the next lines should say `using OSMesa`. |
-| Log says `no OpenGL backend available` / `libOSMesa not found` | `pkgman install mesa mesa_devel`. |
+| Log says `Haiku EGL: eglInitialize failed` / `no OpenGL renderer available` | `pkgman install mesa mesa_eglvnd libglvnd`; check that Renga's Mesa 26.3 is installed (`pkgman search -i mesa`). |
+| Log says `the software renderer was asked for, but the driver reports ...` | The Mesa in use does not honour `LIBGL_ALWAYS_SOFTWARE`; it is not Renga's Mesa 26.3. |
 | Log says `Haiku GL: OpenGL 3.3 is required` | The GL driver in use only offers an older version; check the GLInfo app. |
 
 When reporting a problem, run `build-aux/haiku/collect-logs.sh` and attach the zip it puts on the Desktop.
