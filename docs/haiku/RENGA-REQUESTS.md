@@ -32,8 +32,8 @@ that file are kept consistent.
 | O-11 | Hardware video encode behind the Media Kit (`VideoAcceleration.h`) | Encoding | 2 | Interface landed (`446221a6`); GPU back end waits on Q-3 | F-31 phase 5 |
 | O-12 | A virtual camera producer that applications can feed | Virtual camera | 2 | Landed (`d6f1bc7b`) | F-31 |
 | O-13 | SOCK_SEQPACKET coverage with SCM_RIGHTS in the socket tests | Platform | 3 | Landed (`fcac2cd7`) | F-15 |
-| O-14 | `VideoAccelEncoder` details: bitstream formats, dts/B-frames, rate control, colour, surface release, roster locking | Encoding | 2 | Proposed | F-31 phase 5 |
-| O-15 | H.264 (and HEVC/AV1) in the software reference back end | Encoding | 3 | Proposed | F-31 phase 5 |
+| O-14 | `VideoAccelEncoder` details: bitstream formats, dts/B-frames, rate control, colour, surface release, roster locking | Encoding | 2 | Accepted (Renga batch 19, A-13, 2026-12-14) | F-31 phase 5 |
+| O-15 | H.264 (and HEVC/AV1) in the software reference back end | Encoding | 3 | Accepted (Renga batch 19, A-13, 2026-12-14) | F-31 phase 5 |
 | O-16 | A leftover permission request must not answer the next request | Capture | 3 | Landed (`a1378d54`) | F-58 follow-up |
 | O-17 | Team of each mixer stream | Audio, browser source | 2 | Landed (`cbd2a2c8`) | F-58 follow-up |
 | O-18 | Loopback-only routing by team, not remembered | Browser source | 2 | Landed (`cbd2a2c8`) | F-58 follow-up |
@@ -282,6 +282,24 @@ Not OBS requests. How OBS uses them:
   (`plugins/haiku-media/loopback-audio.cpp`, `libobs/audio-monitoring/haiku/haiku-sound-player.cpp`).
 - **Ducking, microphone processing.** No OBS change. Noted for users in ARCHITECTURE.md section 8.
 - **Several inputs in one virtual device.** Still open in Renga; OBS needs nothing extra once it works.
+
+### Renga catch-up, 2026-11-21 to 2026-12-13 (OBS.md entry of 2026-12-13, `ce/main` `e50608758f`)
+
+Not OBS requests. Reconciled 2026-12-14:
+
+- **Mesa 26.3.0 and libglvnd 1.7.0 in the image** (`7198d1ff62`, image 2026.11.28-batch15). Affects OBS:
+  Mesa removed OSMesa upstream (25.1) and the image no longer has `mesa_swpipe`, so OBS's OSMesa fallback (and
+  `OBS_HAIKU_GL=osmesa`, `test.sh --no-gpu`) has nothing to load. To do: software rendering through EGL and
+  llvmpipe, and dropping the Mesa 22 code and text (docs/haiku/PLAN.md, items 1 and 2).
+- **ffmpeg6 6.1.6-101 in the image** (`50124e7e83`, image 2026.12.05-batch17). To do: build against
+  `ffmpeg6_devel` from RengaPorts instead of HaikuPorts' `ffmpeg8_devel` (PLAN.md, item 3).
+- **Xwayland on by default** (`1c67ef6eb3` and following; `DISPLAY` is now set). The frontend never picks an
+  X11 or Wayland path on Haiku (`OBSApp::OBSInit()`); the EGL display is still `EGL_DEFAULT_DISPLAY` and will
+  ask for the surfaceless platform by name (PLAN.md, item 2).
+- **Sound card clock after a stop or unplug** (`0064f19be0`). Checked: OBS has no resync or restart workaround
+  for it. The loopback's guard against an implausible mixer time stays as general protection.
+- **Volume ramps, clock-drift warm-up, crash reports with registers.** No OBS change.
+- **Native `futex()`** (PR #144): not on `ce/main`. OBS has no futex code of its own; nothing to keep or drop.
 
 ### Planned Renga work OBS will use as it lands
 
